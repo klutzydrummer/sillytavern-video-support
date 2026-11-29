@@ -32,6 +32,9 @@ export const SETTINGS_SPEC = [
     { key: 'autoRequeryCapS', label: 'Auto requery estimate cap (s; empty = no cap)', type: 'num', min: 0, max: 3600, def: '', empty: true },
     { key: 'rpFrames', label: 'Key frames to an image-capable RP (K)', type: 'int', min: 0, max: 6, def: 3 },
     { key: 'rpFrameCtx', label: 'RP context for the frame cap (tokens; K × tokens/frame + 4k ≤ this)', type: 'int', min: 0, max: 1048576, def: 8192 },
+    // E1 (Fold 24): keep a dossier request inside the media model's context (ctx 32768 on the box).
+    { key: 'mediaTokenBudget', label: 'Max media tokens per dossier (frames + audio, "Extract frames" mode; 0 = no cap)', type: 'int', min: 0, max: 1048576, def: 24000 },
+    { key: 'backendVideoFps', label: 'Server video fps for the "Send the video file" clip warning (llama-server --video-fps; empty = no warning)', type: 'num', min: 0, max: 60, def: 4, empty: true },
     { key: 'pricePerHour', label: 'Instance price ($/h; empty = unknown)', type: 'num', min: 0, max: 1000, def: '', empty: true },
 ];
 

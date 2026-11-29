@@ -27,10 +27,21 @@ With Direct routing there are two encodings. Both only touch the main chat gener
 
 Context used = frames x tokens per frame.
 
-- **Frontend mode:** frames = min(duration x fps, Max frames). Defaults are 1 fps and 24 frames max (~24.6k tokens at 1024/frame). The settings panel shows the worst-case estimate; "Tokens per frame" is only used for that estimate.
+- **Frontend mode:** frames = min(duration x fps, Max frames). Defaults are 1 fps and 24 frames max (~24.6k tokens at 1024/frame). The settings panel shows the worst-case estimate. "Tokens per frame" feeds that estimate and, in Dossier routing, the media token budget below; Direct routing does not cap frames.
 - **Tokens per frame** depends on the server. With vastai-llmrunner, `models.json` forces `image_min_tokens = image_max_tokens = 1024`, so every frame costs 1024 tokens regardless of the "Max frame dimension" setting. For other servers set `--image-min-tokens`/`--image-max-tokens` (llama-server) lower to make frames cheaper (Gemma 4 guidance for video is small budgets, ~70–280 tokens/frame, and at most ~60 frames).
 - **Backend mode:** llama-server samples at `--video-fps` (default 4.0), i.e. roughly 4 x tokens-per-frame per second of video (about 4096 tokens/s at 1024). Pass `--video-fps 1` (or lower) when launching. The extension's fps/frame settings do not apply in this mode.
 - SillyTavern's own token counter does not see the video parts (they are added when the request is sent), so ST will not trim chat history to make room. Keep video budgets well under your context size.
+
+### Dossier requests: the media token budget (E1)
+
+In Run 3 a phone dossier request was 12,315 tokens and the media model (Qwen3-Omni, ctx 8192) answered 400 "request (12315 tokens) exceeds the available context size (8192 tokens)". The box now runs the media model at ctx 32768, and the extension keeps each dossier request inside a budget.
+
+- **"Max media tokens per dossier"** (protocol settings; default 24000, 0 = no cap) bounds frames + audio. With the default first-pass answer (2500 tokens) and the text prompt (capsule, questions, checklist; a few thousand tokens) the request stays under 32768. If your media model runs at a smaller ctx, lower it (about ctx − 8000).
+- **"Extract frames in the browser":** before extracting, the extension estimates the request and lowers, in order, the frame count (down to 8, with fps lowered so the kept frames still span the whole clip), the frame width (down to 256 px; only helps when the pixel estimate is above "Tokens per frame"), then the frame count again (down to 1). A toast says what it lowered and the estimated total. If the soundtrack alone is over budget it sends one frame and warns that the clip is too long.
+- **The estimate [U]** (media-budget.js): a frame costs max("Tokens per frame", one token per 28×28 px of a 9:16 portrait frame at "Max frame dimension" width, plus 2), and audio costs 25 tokens per second. These are chosen to over-count; they have not been checked against a live Qwen3-Omni request.
+- **"Send the video file":** the server decodes the clip, so the extension cannot count its tokens. It reads the clip duration from the `<video>` metadata (a short-lived element, metadata only) and warns when the clip is longer than budget ÷ ("Server video fps" × "Tokens per frame" + 25). "Server video fps" (protocol settings, default 4 = llama-server's `--video-fps` default [U]; empty turns the warning off) must match the box. At the defaults the limit is about 6 s; with `--video-fps 1` on the box and the setting at 1 it is about 23 s. The warning does not block the request.
+- **When the media model still overflows**, RTR answers 400 with `error.type: "context_exceeded"` (and the prompt and ctx sizes when llama.cpp reports them; older RTR passes llama's text through a 502, which is recognised too). The card fails with "Video too long for the media model context (N tokens > M): use "Extract frames in the browser", or a shorter clip" (in frames mode the advice is to lower the budget, fps or Max frames). Nothing is stored and the RP model is not unloaded.
+- Live behaviour of the budget toast, the duration probe and the error card has not been tried in SillyTavern [U]; the pure logic is unit-tested.
 
 ## Audio
 

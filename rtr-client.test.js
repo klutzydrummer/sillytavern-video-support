@@ -80,3 +80,23 @@ test('F-B: rtrExtras reads the extras and gives null for anything missing or mal
     assert.deepEqual(rtrExtras({ rp_vision: 'yes', co_set: '', gpu: 'x', timings: { prefill_rp_s: null } }), { rpVision: null, coSet: null, gpu: null, prefillRpS: null });
     assert.deepEqual(rtrExtras({ rp_vision: false, co_set: 'a+b', gpu: { name: 'g' }, timings: { prefill_rp_s: 2.5 } }), { rpVision: false, coSet: 'a+b', gpu: { name: 'g' }, prefillRpS: 2.5 });
 });
+
+test('rtr client: context overflow (RTR R1 400 and raw llama text) maps to kind context with advice per mode', async () => {
+    const { contextExceeded } = await import('./rtr-client.js');
+    const r1 = { status: 400, json: { error: { message: 'context exceeded: …', type: 'context_exceeded', step: 'extract', prompt_tokens: 12315, n_ctx: 8192 }, rtr: { status: 'failed', mode: 'coexist' } } };
+    const c = createRtrClient({ fetch: fakeRtrFetch(() => r1).fetch, baseUrl: 'http://box' });
+    const err = await c.run({ messages: [], mediaModel: 'M', kind: 'dossier' }).then(() => null, e => e);
+    assert.equal(err.kind, 'context');
+    assert.equal(err.step, 'extract');
+    assert.equal(err.res.mode, 'coexist');
+    assert.equal(err.promptTokens, 12315);
+    assert.equal(err.nCtx, 8192);
+    assert.match(describeRtrError(err), /Video too long for the media model context \(12315 tokens > 8192\): use "Extract frames in the browser", or a shorter clip/);
+    assert.match(describeRtrError(err, { mode: 'frontend' }), /Max media tokens per dossier/);
+    // A 502 carrying llama's raw text (older RTR) is recognised too.
+    const raw = { error: { message: 'media step extract failed: HTTP 400 request (12315 tokens) exceeds the available context size (8192 tokens)' } };
+    assert.deepEqual(contextExceeded(raw), { promptTokens: 12315, nCtx: 8192 });
+    assert.deepEqual(contextExceeded({ error: { type: 'exceed_context_size_error', n_prompt_tokens: 9, n_ctx: 8 } }), { promptTokens: 9, nCtx: 8 });
+    assert.equal(contextExceeded({ error: { message: 'rtr.media_model is required' } }), null);
+    assert.equal(contextExceeded(null), null);
+});

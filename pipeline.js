@@ -211,7 +211,7 @@ export function createProtocol(deps) {
                 res = await deps.rtr.run({ messages, mediaModel: model.lsId, rpModel: deps.rpModel?.() || undefined, kind: 'dossier', maxTokens: mmMaxTokens(model, s), flush });
             } catch (err) {
                 if (err instanceof RtrError && err.res) learn(err.res, media.mediaSeconds);
-                const msg = describeRtrError(err);
+                const msg = describeRtrError(err, { mode: s.mediaMode });
                 status(itemId, { error: msg });
                 return { status: 'failed', error: msg, preview: pv };
             }
@@ -262,7 +262,7 @@ export function createProtocol(deps) {
                 res = await deps.rtr.run({ messages, mediaModel: model.lsId, rpModel: deps.rpModel?.() || undefined, kind: 'delta', maxTokens: s.deltaMaxTokens, flush });
             } catch (err) {
                 if (err instanceof RtrError && err.res) learn(err.res, media.mediaSeconds);
-                const msg = describeRtrError(err);
+                const msg = describeRtrError(err, { mode: s.mediaMode });
                 status(itemId, { error: msg });
                 return { status: 'failed', error: msg };
             }

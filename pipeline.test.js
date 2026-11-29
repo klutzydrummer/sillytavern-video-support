@@ -282,3 +282,13 @@ test('F-B: flushed[].repaired is kept on the piggyback requery record; absent fr
         else assert.equal(rec.repaired, true);
     }
 });
+
+test('E1: an RTR context_exceeded 400 fails the card with the actionable text, nothing stored', async () => {
+    const h = harness({ fail: { status: 400, json: { error: { message: 'context exceeded', type: 'context_exceeded', step: 'extract', prompt_tokens: 40000, n_ctx: 32768 }, rtr: { media_model: Q8, mode: 'coexist', status: 'failed' } } } });
+    await h.proto.registerItem({ id: A });
+    const r = await h.proto.ensureDossier(A);
+    assert.equal(r.status, 'failed');
+    assert.match(r.error, /Video too long for the media model context \(40000 tokens > 32768\): use "Extract frames in the browser", or a shorter clip/);
+    assert.equal(h.store.activeVersion(A), null);
+    assert.ok(h.statuses.some(([, s]) => /Video too long/.test(s?.error || '')), 'card status carries the text');
+});

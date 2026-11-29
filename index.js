@@ -47,6 +47,7 @@ import { createStore, runStorageSelfTest } from './dossier-store.js';
 import { sha256 } from './hash.js';
 import { CHAT_SETTINGS_KEY, resolveSettings, settingsRows, setGlobal, setChat } from './settings.js';
 import { createRtrClient } from './rtr-client.js';
+import { planFrames, describePlan, backendClipLimitS, backendClipWarning, wavB64Seconds } from './media-budget.js';
 import { createProtocol } from './pipeline.js';
 import { buildTiers, createTranscriptCache, parseTimestamps } from './tiers.js';
 import { buildCapsule, buildMediaParts, mediaSeconds } from './prompts.js';
@@ -324,8 +325,8 @@ function disposeFFmpeg({ ffmpeg, blobUrls }) {
 const ffmpegRunner = createFFmpegRunner({ load: loadFFmpeg, dispose: disposeFFmpeg });
 
 /** `videoBytes` is handed to the worker (its buffer is transferred); do not reuse it after. */
-async function extractFrames(videoBytes) {
-    const { fps, maxDimension, maxFrames, jpegQuality } = settings();
+async function extractFrames(videoBytes, opts = extractionOpts()) {
+    const { fps, maxDimension, maxFrames, jpegQuality } = opts;
 
     toastr.info('Extracting frames with ffmpeg...', 'Video Support', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: true });
 
@@ -445,14 +446,20 @@ const FRAME_CACHE_MAX_ENTRIES = 5;
 /** @type {Map<string, { signature: string, frames: string[] }>} */
 const frameCache = new Map();
 
-function extractionSignature() {
+/** The extraction knobs from settings; the dossier path may lower fps/maxFrames/maxDimension (media-budget.js). */
+function extractionOpts() {
     const { fps, maxDimension, maxFrames, jpegQuality } = settings();
+    return { fps, maxDimension, maxFrames, jpegQuality };
+}
+
+function extractionSignature(opts) {
+    const { fps, maxDimension, maxFrames, jpegQuality } = opts;
     return JSON.stringify({ fps, maxDimension, maxFrames, jpegQuality });
 }
 
 /** Returns cached frames for this video if the extraction settings still match, otherwise re-extracts. */
-async function getFramesForVideo(videoUrl) {
-    const signature = extractionSignature();
+async function getFramesForVideo(videoUrl, opts = extractionOpts()) {
+    const signature = extractionSignature(opts);
     const cached = frameCache.get(videoUrl);
     if (cached && cached.signature === signature) {
         console.debug(`[VideoSupport] Reusing ${cached.frames.length} cached frames (settings unchanged)`);
@@ -462,7 +469,7 @@ async function getFramesForVideo(videoUrl) {
         return cached.frames;
     }
 
-    const frames = await extractFrames(await videoBytes(videoUrl));
+    const frames = await extractFrames(await videoBytes(videoUrl), opts);
 
     frameCache.delete(videoUrl);
     if (frameCache.size >= FRAME_CACHE_MAX_ENTRIES) {
@@ -899,7 +906,8 @@ function chatLayer(create = false) {
 }
 
 function protocolSettings() {
-    return resolveSettings(settings().protocol, chatLayer());
+    // mediaMode picks the advice in a context-overflow error (rtr-client describeRtrError).
+    return { ...resolveSettings(settings().protocol, chatLayer()), mediaMode: settings().mode };
 }
 
 /** Built per call so a changed URL applies at once. Goes straight to the box (Open fork: transport). */
@@ -940,16 +948,70 @@ async function askQuestions({ prompt, schema, maxTokens }) {
     }
 }
 
+/**
+ * Clip duration from the <video> metadata only (preload="metadata"), on a short-lived
+ * element and object URL that are released at once. null when unknown or after 5 s.
+ */
+async function probeDuration(url) {
+    let objUrl = null;
+    const el = document.createElement('video');
+    try {
+        const blob = await videoBlob(url);
+        const src = blob ? (objUrl = URL.createObjectURL(blob)) : url;
+        el.preload = 'metadata';
+        el.muted = true;
+        const d = await new Promise(resolve => {
+            const t = setTimeout(() => resolve(null), 5000);
+            el.onloadedmetadata = () => { clearTimeout(t); resolve(el.duration); };
+            el.onerror = () => { clearTimeout(t); resolve(null); };
+            el.src = src;
+        });
+        return Number.isFinite(d) && d > 0 ? d : null;
+    } catch {
+        return null;
+    } finally {
+        el.removeAttribute('src');
+        el.load();
+        if (objUrl) URL.revokeObjectURL(objUrl);
+    }
+}
+
+/** At most one budget/clip toast per item and plan, so a requery does not repeat it. */
+const budgetNoticeShown = new Set();
+function budgetNotice(key, text, level = 'info') {
+    if (!text || budgetNoticeShown.has(key)) return;
+    budgetNoticeShown.add(key);
+    if (budgetNoticeShown.size > 50) budgetNoticeShown.delete(budgetNoticeShown.values().next().value);
+    toastr[level](text, 'Video Support', { timeOut: 12000 });
+}
+
 /** Media for the RTR call, from the stored file (frames/audio reuse the legacy caches). Audio is always included. */
-async function getMediaForItem(_itemId, item) {
+async function getMediaForItem(itemId, item) {
     const url = item?.media_url;
     if (!url) throw new Error('no stored media for this item');
+    const ps = protocolSettings();
     if (settings().mode === 'frontend') {
-        const frames = await getFramesForVideo(url);
         // Dossier mode always sends the soundtrack (P6 #19): the transcript and timeline need it.
+        // Audio first: its length gives the clip duration for the token budget (E1).
         const audio = await getAudioForVideo(url);
-        const fps = settings().fps;
-        return { mediaParts: buildMediaParts({ mode: 'frontend', frames, fps, audioB64: audio }), mediaSeconds: mediaSeconds({ frames, fps }) };
+        const durationS = wavB64Seconds(audio, AUDIO_SAMPLE_RATE) ?? await probeDuration(url);
+        const s = settings();
+        const plan = planFrames({ durationS, fps: s.fps, maxFrames: s.maxFrames, maxDimension: s.maxDimension,
+            tokensPerFrame: s.tokensPerFrame, withAudio: !!audio, budget: ps.mediaTokenBudget || null });
+        const msg = describePlan(plan);
+        if (msg) {
+            console.info(`[VideoSupport] ${itemId}: ${msg}`);
+            budgetNotice(`${itemId}|${plan.fps}|${plan.maxFrames}|${plan.maxDimension}`, msg, plan.fits ? 'info' : 'warning');
+        }
+        const frames = await getFramesForVideo(url, { ...extractionOpts(), fps: plan.fps, maxFrames: plan.maxFrames, maxDimension: plan.maxDimension });
+        return { mediaParts: buildMediaParts({ mode: 'frontend', frames, fps: plan.fps, audioB64: audio }), mediaSeconds: mediaSeconds({ frames, fps: plan.fps }) };
+    }
+    // Backend: the server decodes the clip, so its tokens cannot be counted here; only
+    // the duration is checked (E1). A context overflow still comes back as a clear error.
+    const limitS = backendClipLimitS({ budget: ps.mediaTokenBudget, videoFps: ps.backendVideoFps, tokensPerFrame: settings().tokensPerFrame });
+    if (limitS !== null) {
+        const warn = backendClipWarning(await probeDuration(url), limitS);
+        if (warn) budgetNotice(`${itemId}|backend`, warn, 'warning');
     }
     // The one base64 copy for the RTR call; not kept after the request (D2 #3).
     return { mediaParts: buildMediaParts({ mode: 'backend', videoUrl: await videoDataUrl(url) }), mediaSeconds: null };
@@ -1546,7 +1608,7 @@ function createSettingsUI() {
                     <div class="video-support-setting">
                         <label for="video_support_tokens_per_frame">Tokens per frame</label>
                         <input type="number" id="video_support_tokens_per_frame" class="text_pole" min="1" max="16384" step="1" />
-                        <small class="video-support-hint">Used only for the estimate. 1024 matches vastai-llmrunner, which forces 1024 image tokens regardless of frame size. ST's own token counter does not see video frames.</small>
+                        <small class="video-support-hint">Used for the estimate and, in Dossier routing, as the per-frame floor of the media token budget ("Max media tokens per dossier" in the protocol settings; fps, Max frames and then frame width are lowered to fit). 1024 matches vastai-llmrunner, which forces 1024 image tokens regardless of frame size. ST's own token counter does not see video frames.</small>
                     </div>
                     <div class="video-support-setting">
                         <label for="video_support_jpeg_quality">JPEG quality</label>

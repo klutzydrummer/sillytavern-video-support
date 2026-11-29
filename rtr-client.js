@@ -31,19 +31,46 @@ export function rtrExtras(res) {
 }
 
 export class RtrError extends Error {
-    constructor(message, { kind, status = null, step = null, res = null } = {}) {
+    constructor(message, { kind, status = null, step = null, res = null, promptTokens = null, nCtx = null } = {}) {
         super(message);
         this.name = 'RtrError';
-        this.kind = kind;     // 'busy' | 'step' | 'request' | 'network' | 'protocol'
+        this.kind = kind;     // 'busy' | 'step' | 'request' | 'context' | 'network' | 'protocol'
         this.status = status;
         this.step = step;
-        this.res = res;       // the rtr result on 502 (timings, plan, partial result)
+        this.res = res;       // the rtr result on 502 / context 400 (timings, plan, partial result)
+        this.promptTokens = promptTokens; // 'context' only, when the server reports them
+        this.nCtx = nCtx;
     }
 }
 
-/** User-facing text for an RtrError. */
-export function describeRtrError(err) {
+const CTX_RE = /request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/;
+
+/**
+ * Is this error body a context overflow? RTR (R1) sends 400 {error:{type:'context_exceeded',
+ * prompt_tokens?, n_ctx?}, rtr}; llama-server sends type 'exceed_context_size_error' or the
+ * text "request (N tokens) exceeds the available context size (M tokens)".
+ * @returns {{promptTokens: number|null, nCtx: number|null}|null}
+ */
+export function contextExceeded(data) {
+    const e = data?.error && typeof data.error === 'object' ? data.error : {};
+    const m = CTX_RE.exec(String(e.message || ''));
+    if (!m && e.type !== 'context_exceeded' && e.type !== 'exceed_context_size_error') return null;
+    const n = (v, i) => (Number.isInteger(v) ? v : m ? Number(m[i]) : null);
+    return { promptTokens: n(e.prompt_tokens ?? e.n_prompt_tokens, 1), nCtx: n(e.n_ctx, 2) };
+}
+
+/**
+ * User-facing text for an RtrError. `mode` is the extension's media mode
+ * ('backend' | 'frontend'); it picks the advice for a context overflow.
+ */
+export function describeRtrError(err, { mode } = {}) {
     switch (err?.kind) {
+    case 'context': {
+        const size = err.promptTokens && err.nCtx ? ` (${err.promptTokens} tokens > ${err.nCtx})` : '';
+        return mode === 'frontend'
+            ? `Video too long for the media model context${size}: lower "Max media tokens per dossier", lower fps or Max frames, or use a shorter clip.`
+            : `Video too long for the media model context${size}: use "Extract frames in the browser", or a shorter clip.`;
+    }
     case 'busy': return 'Media swap in progress; try again shortly.';
     case 'step': return `Media step failed${err.step ? ` (${err.step})` : ''}: ${err.message}`;
     case 'request': return `Media request rejected: ${err.message}`;
@@ -83,6 +110,8 @@ export function createRtrClient({ fetch, baseUrl, headers, timeoutMs = 0 }) {
         const msg = data?.error?.message || `HTTP ${resp.status}`;
         if (resp.status === 503) throw new RtrError(msg, { kind: 'busy', status: 503 });
         if (resp.status === 502) throw new RtrError(msg, { kind: 'step', status: 502, step: data?.error?.step ?? null, res: data?.rtr ?? null });
+        const ctx = resp.status >= 400 && resp.status < 500 ? contextExceeded(data) : null;
+        if (ctx) throw new RtrError(msg, { kind: 'context', status: resp.status, step: data?.error?.step ?? null, res: data?.rtr ?? null, ...ctx });
         if (resp.status === 400) throw new RtrError(msg, { kind: 'request', status: 400 });
         throw new RtrError(msg, { kind: resp.status >= 500 ? 'network' : 'protocol', status: resp.status });
     }
