@@ -62,7 +62,8 @@ test('settings: empty cap is a real value; clamping and junk', () => {
 test('settings: E1 media token budget and backend video fps defaults', async () => {
     const { defaultSettings, normalizeValue } = await import('./settings.js');
     const d = defaultSettings();
-    assert.equal(d.mediaTokenBudget, 24000);
+    assert.equal(d.mediaTokenBudget, 40000);
+    assert.equal(d.mediaCtx, 49152);
     assert.equal(d.backendVideoFps, 4);
     assert.equal(normalizeValue('backendVideoFps', ''), '');
     assert.equal(normalizeValue('mediaTokenBudget', 0), 0);

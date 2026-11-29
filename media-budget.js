@@ -8,43 +8,71 @@
  *
  * Frontend mode ("Extract frames in the browser"): frames and audio are counted
  * here, and fps / frame count / frame size are reduced to fit.
- * Backend mode ("Send the video file"): the server decodes the clip, so tokens
- * cannot be counted here. Only a clip-duration warning is possible.
+ * Backend mode ("Send the video file"): the server decodes the clip. For Qwen3-Omni
+ * the box's fixed native-video layout gives an estimate from the duration; for other
+ * models only a clip-duration warning is possible.
  *
  * Estimates (all [U], chosen to over-count rather than under-count):
- * - Image tokens: one token per 28×28 px (14 px patches merged 2×2, the Qwen2.5-VL
- *   layout; Qwen3-class encoders with 16 px patches give fewer) plus 2 marker
- *   tokens. The extension's "Tokens per frame" setting (1024: vastai-llmrunner
- *   forces image min = max = 1024 tokens) is a floor: a frame costs
+ * - Image tokens: one token per 28×28 px by default (14 px patches merged 2×2) or 32×32 px
+ *   for Qwen3-Omni (16 px patches merged 2×2) plus 2 marker
+ *   tokens. The per-model tokens per frame (576 Qwen3-Omni; 1024 others, the
+ *   "Tokens per frame" setting) is a floor: a frame costs
  *   max(tokensPerFrame, pixel estimate).
  * - Frame shape: ffmpeg scales to width = maxDimension with the aspect kept
  *   (`scale=W:-2`), so a portrait phone clip is taller than wide. The estimate
  *   assumes a 9:16 portrait frame (height = width × 16/9), the worst common case.
- * - Audio: 25 tokens per second (the Qwen2.5-Omni audio rate; Qwen3-Omni's
- *   encoder is reported at a lower rate).
+ * - Audio: 25 tokens per second by default (Qwen2.5-Omni rate); 12.5 for Qwen3-Omni.
+ * - Per-model numbers (tokens per frame, px per token, audio rate): see mediaProfile().
  *
  * Pure module: no SillyTavern imports.
  */
 
-export const PX_PER_TOKEN = 28;            // [U] side of one image token in pixels
+export const PX_PER_TOKEN = 28;            // [U] side of one image token in pixels (default / unknown models)
 export const IMAGE_MARKER_TOKENS = 2;      // [U] vision start/end markers per image
 export const PORTRAIT_RATIO = 16 / 9;      // [U] worst common aspect (phone portrait)
-export const AUDIO_TOKENS_PER_S = 25;      // [U] audio tokens per second of soundtrack
+export const AUDIO_TOKENS_PER_S = 25;      // [U] audio tokens per second of soundtrack (default / unknown models)
+export const DEFAULT_TOKENS_PER_FRAME = 1024; // Gemma / LFM3 on the box (image min = max = 1024)
+export const DEFAULT_MEDIA_CTX = 49152;    // media ctx on the box (Qwen3-Omni, E3)
+
+/**
+ * Per-model estimate profile (E3, Fold 26). Qwen3-Omni on the box runs
+ * IMAGE_MIN/MAX_TOKENS = 576 per image (the Qwen reference detail at 1 fps), its
+ * vision projector merges 32 px per token (patch 16, merge 2), and its audio encoder
+ * gives 13 tokens per 100 mel frames = 13/s; 12.5/s is used (the spec figure; the
+ * 4% difference is inside the budget's slack). For native video (Qwen3-VL template)
+ * llama.cpp fixes 2 fps and caps a whole clip at 12,288 vision tokens, plus a
+ * "<X.Y seconds>" stamp (~7 tokens) per frame pair; the soundtrack is sent
+ * separately as input_audio.
+ * Source: primers/qwen3-omni-video-tokens.md (llama.cpp b12826 tools/mtmd).
+ * Any other / unknown model gets the old numbers (1024/frame, 28 px, 25 audio tok/s).
+ */
+export const QWEN_PROFILE = Object.freeze({
+    family: 'qwen', tokensPerFrame: 576, pxPerToken: 32, audioRate: 12.5,
+    nativeVideo: Object.freeze({ fps: 2, minFrames: 4, maxFrames: 768, maxVisionTokens: 12288, perFrameCap: 2040, stampPerPair: 7 }),
+});
+export const DEFAULT_PROFILE = Object.freeze({
+    family: 'other', tokensPerFrame: DEFAULT_TOKENS_PER_FRAME, pxPerToken: PX_PER_TOKEN, audioRate: AUDIO_TOKENS_PER_S, nativeVideo: null,
+});
+
+/** Profile for a media model (media-models.js entry); null / unknown → DEFAULT_PROFILE. */
+export function mediaProfile(model) {
+    return model && model.family === 'qwen' ? QWEN_PROFILE : DEFAULT_PROFILE;
+}
 /** Reduction floors: below these the next knob is used first. */
 export const MIN_DIMENSION = 256;
 export const SOFT_MIN_FRAMES = 8;
 
 /** Pixel-based token estimate for one frame of width `maxDimension` (portrait worst case). */
-export function pixelFrameTokens(maxDimension) {
+export function pixelFrameTokens(maxDimension, px = PX_PER_TOKEN) {
     const w = Math.max(1, Number(maxDimension) || 0);
     const h = Math.ceil(w * PORTRAIT_RATIO);
-    return Math.ceil(w / PX_PER_TOKEN) * Math.ceil(h / PX_PER_TOKEN) + IMAGE_MARKER_TOKENS;
+    return Math.ceil(w / px) * Math.ceil(h / px) + IMAGE_MARKER_TOKENS;
 }
 
 /** Tokens one frame costs: the server floor (tokensPerFrame) or the pixel estimate, whichever is larger. */
-export function frameTokens(maxDimension, tokensPerFrame = 0) {
+export function frameTokens(maxDimension, tokensPerFrame = 0, px = PX_PER_TOKEN) {
     const floor = Number(tokensPerFrame) > 0 ? Math.ceil(Number(tokensPerFrame)) : 0;
-    return Math.max(floor, pixelFrameTokens(maxDimension));
+    return Math.max(floor, pixelFrameTokens(maxDimension, px));
 }
 
 export function audioTokens(durationS, rate = AUDIO_TOKENS_PER_S) {
@@ -60,16 +88,16 @@ export function naturalFrameCount(durationS, fps, maxFrames) {
 }
 
 /** Largest width (step 32, ≥ MIN_DIMENSION) whose frame cost fits `perFrame`, or MIN_DIMENSION. */
-function dimensionFor(perFrame, current, tokensPerFrame) {
+function dimensionFor(perFrame, current, tokensPerFrame, px) {
     let d = Math.floor(current / 32) * 32;
-    while (d > MIN_DIMENSION && frameTokens(d, tokensPerFrame) > perFrame) d -= 32;
+    while (d > MIN_DIMENSION && frameTokens(d, tokensPerFrame, px) > perFrame) d -= 32;
     return Math.max(MIN_DIMENSION, d);
 }
 
 /**
  * Plan a frontend extraction that fits the budget.
  * @param {{durationS: number|null, fps: number, maxFrames: number, maxDimension: number,
- *   tokensPerFrame: number, withAudio: boolean, budget: number}} p
+ *   tokensPerFrame: number, withAudio: boolean, budget: number, pxPerToken?: number, audioRate?: number}} p
  * @returns {{fps: number, maxFrames: number, maxDimension: number, frames: number,
  *   frameTokens: number, audioTokens: number, tokens: number, budget: number,
  *   fits: boolean, reduced: string[]}}
@@ -82,12 +110,14 @@ export function planFrames(p) {
     const max0 = Math.max(1, Math.round(Number(p.maxFrames) || 1));
     const dim0 = Math.max(1, Math.round(Number(p.maxDimension) || 512));
     const tpf = Number(p.tokensPerFrame) || 0;
+    const px = Number(p.pxPerToken) > 0 ? Number(p.pxPerToken) : PX_PER_TOKEN;
+    const rate = Number(p.audioRate) > 0 ? Number(p.audioRate) : AUDIO_TOKENS_PER_S;
     const budget = Number(p.budget);
     const dur = Number(p.durationS) > 0 ? Number(p.durationS) : null;
-    const aTok = p.withAudio ? audioTokens(dur) : 0;
+    const aTok = p.withAudio ? audioTokens(dur, rate) : 0;
     const out = (fps, maxFrames, maxDimension, reduced) => {
         const frames = naturalFrameCount(dur, fps, maxFrames);
-        const fTok = frames * frameTokens(maxDimension, tpf);
+        const fTok = frames * frameTokens(maxDimension, tpf, px);
         const tokens = fTok + aTok;
         return { fps, maxFrames, maxDimension, frames, frameTokens: fTok, audioTokens: aTok, tokens,
             budget: Number.isFinite(budget) ? budget : null, fits: !Number.isFinite(budget) || tokens <= budget, reduced };
@@ -99,14 +129,14 @@ export function planFrames(p) {
     const n0 = first.frames;
     let dim = dim0;
     // 1. Fewer frames, down to a soft floor.
-    let n = Math.max(0, Math.floor(room / frameTokens(dim, tpf)));
+    let n = Math.max(0, Math.floor(room / frameTokens(dim, tpf, px)));
     const soft = Math.min(n0, SOFT_MIN_FRAMES);
     // 2. Below the soft floor, try smaller frames first (only helps above the tokensPerFrame floor).
     if (n < soft) {
-        const smaller = dimensionFor(room / soft, dim, tpf);
+        const smaller = dimensionFor(room / soft, dim, tpf, px);
         if (smaller < dim) {
             dim = smaller;
-            n = Math.max(0, Math.floor(room / frameTokens(dim, tpf)));
+            n = Math.max(0, Math.floor(room / frameTokens(dim, tpf, px)));
         }
     }
     // 3. Then fewer frames again, down to one.
@@ -122,7 +152,7 @@ export function planFrames(p) {
     const res = out(fps, n, dim, reduced);
     // Keep the frame count exact even if fps rounding would sample one more.
     res.frames = Math.min(res.frames, n);
-    res.frameTokens = res.frames * frameTokens(dim, tpf);
+    res.frameTokens = res.frames * frameTokens(dim, tpf, px);
     res.tokens = res.frameTokens + aTok;
     res.fits = res.tokens <= budget;
     return res;
@@ -140,20 +170,45 @@ export function describePlan(plan) {
 }
 
 /**
- * Backend mode: the longest clip whose estimated tokens fit the budget. The server
- * samples the clip at its own --video-fps (llama-server default 4.0 [U]; the box does
- * not set it) and each frame costs at least tokensPerFrame, plus the soundtrack.
+ * Backend mode, Qwen3-Omni: estimated media tokens of a native-video request. The box
+ * fixes 2 fps (--video-fps is ignored), clamps frames to [4, 768] and caps the whole
+ * clip at 12,288 vision tokens; a ~7-token time stamp per frame pair is added and the
+ * soundtrack goes separately as input_audio. Per-frame vision cost is over-counted at
+ * 2040/s ÷ 2 (the primer's native rate up to ~6 s). null when the duration is unknown.
+ */
+export function nativeVideoEstimate(durationS, profile = QWEN_PROFILE, withAudio = true) {
+    const nv = profile?.nativeVideo, d = Number(durationS);
+    if (!nv || !Number.isFinite(d) || d <= 0) return null;
+    const frames = Math.min(nv.maxFrames, Math.max(nv.minFrames, Math.ceil(d * nv.fps)));
+    const vision = Math.min(nv.maxVisionTokens, Math.ceil(d * nv.perFrameCap));
+    const stamps = Math.ceil(frames / 2) * nv.stampPerPair;
+    const audio = withAudio ? audioTokens(d, profile.audioRate) : 0;
+    return { frames, vision, stamps, audio, tokens: vision + stamps + audio };
+}
+
+/** Qwen native-video warning: only when the estimate does not fit the media ctx. '' otherwise. */
+export function nativeVideoWarning(est, mediaCtx) {
+    const ctx = Number(mediaCtx);
+    if (!est || !(ctx > 0) || est.tokens <= ctx) return '';
+    return `This clip is estimated at ~${est.tokens} media tokens, over the media model's context (${ctx}). `
+        + 'Use a shorter clip, or switch "How the video reaches the media model" to "Extract frames in the browser" (it caps frames to fit).';
+}
+
+/**
+ * Backend mode, other models (LFM3 / unknown): the longest clip whose estimated tokens
+ * fit the budget. The server samples the clip at its own --video-fps (llama-server
+ * default 4.0 [U]) and each frame costs at least tokensPerFrame, plus the soundtrack.
  * null when the budget or the fps is off.
  */
-export function backendClipLimitS({ budget, videoFps, tokensPerFrame, withAudio = true }) {
+export function backendClipLimitS({ budget, videoFps, tokensPerFrame, withAudio = true, audioRate = AUDIO_TOKENS_PER_S }) {
     const b = Number(budget), f = Number(videoFps), t = Number(tokensPerFrame) || 0;
     if (!(b > 0) || !(f > 0) || videoFps === '' || videoFps === null) return null;
-    const perS = f * Math.max(1, t) + (withAudio ? AUDIO_TOKENS_PER_S : 0);
+    const perS = f * Math.max(1, t) + (withAudio ? audioRate : 0);
     return Math.floor(b / perS * 10) / 10;
 }
 
 /**
- * Backend mode guard: the server decodes the clip, so only its duration is known here.
+ * Backend mode guard (non-Qwen): only the duration is known here.
  * @returns {string} a warning, or '' when the clip is within the limit, the limit is off
  *   (null) or the duration is unknown.
  */

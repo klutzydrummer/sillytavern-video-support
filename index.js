@@ -47,7 +47,7 @@ import { createStore, runStorageSelfTest } from './dossier-store.js';
 import { sha256 } from './hash.js';
 import { CHAT_SETTINGS_KEY, resolveSettings, settingsRows, setGlobal, setChat } from './settings.js';
 import { createRtrClient } from './rtr-client.js';
-import { planFrames, describePlan, backendClipLimitS, backendClipWarning, wavB64Seconds } from './media-budget.js';
+import { planFrames, describePlan, backendClipLimitS, backendClipWarning, wavB64Seconds, mediaProfile, nativeVideoEstimate, nativeVideoWarning } from './media-budget.js';
 import { createProtocol } from './pipeline.js';
 import { buildTiers, createTranscriptCache, parseTimestamps } from './tiers.js';
 import { buildCapsule, buildMediaParts, mediaSeconds } from './prompts.js';
@@ -86,11 +86,11 @@ async function loadExtensionAPIs() {
 }
 
 const DEFAULTS = {
-    mode: 'backend', // E2: the raw file to the media model; no ffmpeg.wasm in the webview. Saved values are kept.
+    mode: 'frontend', // E3 (provisional): frames at Qwen reference detail for every clip. E2 had 'backend' (no ffmpeg.wasm in the webview). Saved values are kept.
     fps: 1,
-    maxDimension: 512,
-    maxFrames: 24,
-    tokensPerFrame: 1024, // vastai-llmrunner models.json forces image min=max=1024 tokens
+    maxDimension: 576, // 18×32 patches = 576 Qwen3-Omni tokens for a 9:16 frame (32 px per token)
+    maxFrames: 60,     // a 60 s clip at 1 fps fits unreduced in the 40000 budget
+    tokensPerFrame: 1024, // Gemma/LFM3 on vastai-llmrunner: image min=max=1024 tokens (Qwen3-Omni uses 576, media-budget.js)
     jpegQuality: 0.7,
     maxUploadMB: 50, // refuse videos larger than this (base64 inflates ~33% on the wire)
     cdnBase: DEFAULT_CDN_BASE,
@@ -985,6 +985,11 @@ function budgetNotice(key, text, level = 'info') {
     toastr[level](text, 'Video Support', { timeOut: 12000 });
 }
 
+/** The media model this item goes to (null when unresolved → default estimate profile). */
+function mediaModelFor(item) {
+    try { return protocol.itemModel(item); } catch { return null; }
+}
+
 /** Media for the RTR call, from the stored file (frames/audio reuse the legacy caches). Audio is always included. */
 async function getMediaForItem(itemId, item) {
     const url = item?.media_url;
@@ -996,8 +1001,10 @@ async function getMediaForItem(itemId, item) {
         const audio = await getAudioForVideo(url);
         const durationS = wavB64Seconds(audio, AUDIO_SAMPLE_RATE) ?? await probeDuration(url);
         const s = settings();
+        const prof = mediaProfile(mediaModelFor(item));
         const plan = planFrames({ durationS, fps: s.fps, maxFrames: s.maxFrames, maxDimension: s.maxDimension,
-            tokensPerFrame: s.tokensPerFrame, withAudio: !!audio, budget: ps.mediaTokenBudget || null });
+            tokensPerFrame: prof.family === 'qwen' ? prof.tokensPerFrame : s.tokensPerFrame,
+            pxPerToken: prof.pxPerToken, audioRate: prof.audioRate, withAudio: !!audio, budget: ps.mediaTokenBudget || null });
         const msg = describePlan(plan);
         if (msg) {
             console.info(`[VideoSupport] ${itemId}: ${msg}`);
@@ -1008,10 +1015,17 @@ async function getMediaForItem(itemId, item) {
     }
     // Backend: the server decodes the clip, so its tokens cannot be counted here; only
     // the duration is checked (E1). A context overflow still comes back as a clear error.
-    const limitS = backendClipLimitS({ budget: ps.mediaTokenBudget, videoFps: ps.backendVideoFps, tokensPerFrame: settings().tokensPerFrame });
-    if (limitS !== null) {
-        const warn = backendClipWarning(await probeDuration(url), limitS);
+    const prof = mediaProfile(mediaModelFor(item));
+    if (prof.nativeVideo) {
+        // Qwen3-Omni: the box fixes 2 fps and caps a clip at 12,288 vision tokens, so the estimate comes from the duration.
+        const warn = nativeVideoWarning(nativeVideoEstimate(await probeDuration(url), prof), ps.mediaCtx);
         if (warn) budgetNotice(`${itemId}|backend`, warn, 'warning');
+    } else {
+        const limitS = backendClipLimitS({ budget: ps.mediaTokenBudget, videoFps: ps.backendVideoFps, tokensPerFrame: settings().tokensPerFrame, audioRate: prof.audioRate });
+        if (limitS !== null) {
+            const warn = backendClipWarning(await probeDuration(url), limitS);
+            if (warn) budgetNotice(`${itemId}|backend`, warn, 'warning');
+        }
     }
     // The one base64 copy for the RTR call; not kept after the request (D2 #3).
     return { mediaParts: buildMediaParts({ mode: 'backend', videoUrl: await videoDataUrl(url) }), mediaSeconds: null };
