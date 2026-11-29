@@ -152,18 +152,16 @@ function toggleFrontendOptions() {
 }
 
 /**
- * Routing badge, and the Video encoding select only under Direct (Fold 19, option A).
- * Under Dossier the stored encoding still decides how the video reaches the media model.
+ * Routing badge, and the hint under the encoding select (Fold 20, fork 5).
+ * The select shows under both Routing modes; only the hint says where the video goes.
  */
 function renderRoutingUI() {
     const st = routingStatus(settings());
     $('#video_support_routing_badge').text(st.badge.text)
         .removeClass('tone-good tone-bad tone-info').addClass(`tone-${st.badge.tone}`);
-    const direct = st.reason === 'direct';
-    $('#video_support_encoding_direct').toggle(direct);
-    const enc = settings().mode === 'frontend' ? 'frames and audio extracted in the browser' : 'the video file, decoded on the box';
-    $('#video_support_encoding_dossier_note').toggle(!direct)
-        .text(`Dossier: the video goes once to the media model on the box as ${enc} (switch Routing to Direct to change this). The chat model gets text, plus key frames if enabled below.`);
+    $('#video_support_encoding_hint').text(st.reason === 'direct'
+        ? 'Under Direct the video goes to the chat model with every reply that owns it, encoded as chosen here. This does not route anything to the box; for that, set Routing to Dossier.'
+        : 'Under Dossier the video goes once to the media model through the box, encoded as chosen here. The chat model gets text, plus key frames if enabled below.');
 }
 
 function bindSettingsEvents() {
@@ -1321,15 +1319,12 @@ function createSettingsUI() {
                     <small class="video-support-hint">Base URL of the GPU box, the same one the chat API uses, without /v1. The extension adds /v1/chat/completions with model "media-dossier", and the box's guard passes that to the media router (RTR). The browser calls it directly, so the box must allow your SillyTavern origin (see LLAMACPP_SETUP.md).</small>
                 </div>
                 <div class="video-support-setting">
-                    <div id="video_support_encoding_direct" style="display:none;">
-                        <label for="video_support_mode">Video encoding</label>
-                        <select id="video_support_mode" class="text_pole">
-                            <option value="backend">Send the video file (server decodes)</option>
-                            <option value="frontend">Extract frames in the browser</option>
-                        </select>
-                        <small class="video-support-hint">How Direct sends the video to the chat model. This does not route anything to the box; for that, set Routing to Dossier.</small>
-                    </div>
-                    <small id="video_support_encoding_dossier_note" class="video-support-hint"></small>
+                    <label for="video_support_mode">How the video reaches the media model</label>
+                    <select id="video_support_mode" class="text_pole">
+                        <option value="backend">Send the video file (server decodes)</option>
+                        <option value="frontend">Extract frames in the browser</option>
+                    </select>
+                    <small id="video_support_encoding_hint" class="video-support-hint"></small>
                 </div>
                 <div id="video_support_frontend_options" style="display:none;">
                     <hr>
