@@ -90,10 +90,10 @@ test('budget: WAV base64 length gives the clip duration', () => {
     assert.equal(wavB64Seconds(''), null);
 });
 
-const qwen = { family: 'qwen', tokensPerFrame: 576, pxPerToken: 32, audioRate: 12.5 };
-const qbase = { fps: 1, maxFrames: 60, maxDimension: 576, tokensPerFrame: 576, pxPerToken: 32, audioRate: 12.5, withAudio: true, budget: 40000 };
+const qwen = { family: 'qwen', tokensPerFrame: 288, pxPerToken: 32, audioRate: 12.5 };
+const qbase = { fps: 2, maxFrames: 120, maxDimension: 384, tokensPerFrame: 288, pxPerToken: 32, audioRate: 12.5, withAudio: true, budget: 40000 };
 
-test('profile: Qwen gets 576 tok/frame, 32 px, 12.5 audio; others and unknown get the old numbers', () => {
+test('profile: Qwen gets 288 tok/frame, 32 px, 12.5 audio; others and unknown get the old numbers', () => {
     assert.equal(mediaProfile({ family: 'qwen' }), QWEN_PROFILE);
     assert.equal(mediaProfile({ family: 'lfm3' }), DEFAULT_PROFILE);
     assert.equal(mediaProfile(null), DEFAULT_PROFILE);
@@ -101,26 +101,34 @@ test('profile: Qwen gets 576 tok/frame, 32 px, 12.5 audio; others and unknown ge
     assert.equal(DEFAULT_PROFILE.audioRate, 25);
 });
 
-test('Qwen frames: a 576 px portrait frame is 18 x 32 patches + 2 markers; audio at 12.5/s', () => {
-    assert.equal(pixelFrameTokens(576, 32), 18 * 32 + 2);
-    assert.equal(frameTokens(576, 576, 32), 578);
+test('Qwen frames: a 384 px portrait frame is 12 x 22 patches + 2 markers, under the 288 floor; audio at 12.5/s', () => {
+    assert.equal(pixelFrameTokens(384, 32), 12 * 22 + 2);
+    assert.equal(frameTokens(384, 288, 32), 288);
     assert.equal(audioTokens(60, 12.5), 750);
 });
 
-test('Qwen frames: a 60 s clip at 1 fps fits the 40000 budget unreduced', () => {
+test('Qwen frames: a 60 s clip at 2 fps fits the 40000 budget unreduced', () => {
     const p = planFrames({ ...qbase, durationS: 60 });
-    assert.equal(p.frames, 60);
+    assert.equal(p.frames, 120);
+    assert.equal(p.fps, 2);
     assert.deepEqual(p.reduced, []);
-    assert.equal(p.tokens, 60 * 578 + 750);
+    assert.equal(p.tokens, 120 * 288 + 750);
     assert.equal(p.fits, true);
 });
 
-test('Qwen frames: a 120 s clip reduces fps so the kept frames span the whole clip', () => {
-    const p = planFrames({ ...qbase, maxFrames: 120, durationS: 120 });
-    // room = 40000 - 1500 = 38500 → 66 frames at 578.
-    assert.equal(p.frames, 66);
-    assert.ok(p.fps < 1 && p.fps * 120 <= 66 + 1e-9);
-    assert.ok(p.tokens <= 40000);
+test('Qwen frames: a 120 s clip lowers fps to 1 so 120 frames span the whole clip', () => {
+    const p = planFrames({ ...qbase, durationS: 120 });
+    assert.equal(p.frames, 120);
+    assert.equal(p.fps, 1);
+    assert.equal(p.tokens, 120 * 288 + 1500);
+    assert.ok(p.fits && p.tokens <= 40000);
+    assert.match(p.reduced[0], /fps 2 → 1/);
+});
+
+test('Qwen frames: a 300 s clip is reduced by the budget and still spans the clip', () => {
+    const p = planFrames({ ...qbase, durationS: 300 });
+    assert.ok(p.fits && p.tokens <= 40000);
+    assert.ok(p.fps * 300 <= p.frames + 1e-9 + 1);
 });
 
 test('Qwen native video: 2 fps, whole clip capped at 12,288 vision tokens, +7 per frame pair, audio apart', () => {

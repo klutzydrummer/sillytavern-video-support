@@ -87,10 +87,10 @@ async function loadExtensionAPIs() {
 
 const DEFAULTS = {
     mode: 'frontend', // E3 (provisional): frames at Qwen reference detail for every clip. E2 had 'backend' (no ffmpeg.wasm in the webview). Saved values are kept.
-    fps: 1,
-    maxDimension: 576, // 18×32 patches = 576 Qwen3-Omni tokens for a 9:16 frame (32 px per token)
-    maxFrames: 60,     // a 60 s clip at 1 fps fits unreduced in the 40000 budget
-    tokensPerFrame: 1024, // Gemma/LFM3 on vastai-llmrunner: image min=max=1024 tokens (Qwen3-Omni uses 576, media-budget.js)
+    fps: 2,
+    maxDimension: 384, // 384x683 9:16 = 12x22 patches of 32 px = 264 + 2 = 266 tokens, under the 288 the box forces per image
+    maxFrames: 120,    // a 60 s clip at 2 fps fits unreduced in the 40000 budget
+    tokensPerFrame: 1024, // Gemma/LFM3 on vastai-llmrunner: image min=max=1024 tokens (Qwen3-Omni uses 288, media-budget.js)
     jpegQuality: 0.7,
     maxUploadMB: 50, // refuse videos larger than this (base64 inflates ~33% on the wire)
     cdnBase: DEFAULT_CDN_BASE,

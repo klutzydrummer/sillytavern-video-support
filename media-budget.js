@@ -15,7 +15,7 @@
  * Estimates (all [U], chosen to over-count rather than under-count):
  * - Image tokens: one token per 28×28 px by default (14 px patches merged 2×2) or 32×32 px
  *   for Qwen3-Omni (16 px patches merged 2×2) plus 2 marker
- *   tokens. The per-model tokens per frame (576 Qwen3-Omni; 1024 others, the
+ *   tokens. The per-model tokens per frame (288 Qwen3-Omni; 1024 others, the
  *   "Tokens per frame" setting) is a floor: a frame costs
  *   max(tokensPerFrame, pixel estimate).
  * - Frame shape: ffmpeg scales to width = maxDimension with the aspect kept
@@ -36,7 +36,7 @@ export const DEFAULT_MEDIA_CTX = 49152;    // media ctx on the box (Qwen3-Omni, 
 
 /**
  * Per-model estimate profile (E3, Fold 26). Qwen3-Omni on the box runs
- * IMAGE_MIN/MAX_TOKENS = 576 per image (the Qwen reference detail at 1 fps), its
+ * IMAGE_MIN/MAX_TOKENS = 288 per image (E4, Fold 27: 2 fps x 288 tok/frame), its
  * vision projector merges 32 px per token (patch 16, merge 2), and its audio encoder
  * gives 13 tokens per 100 mel frames = 13/s; 12.5/s is used (the spec figure; the
  * 4% difference is inside the budget's slack). For native video (Qwen3-VL template)
@@ -47,7 +47,7 @@ export const DEFAULT_MEDIA_CTX = 49152;    // media ctx on the box (Qwen3-Omni, 
  * Any other / unknown model gets the old numbers (1024/frame, 28 px, 25 audio tok/s).
  */
 export const QWEN_PROFILE = Object.freeze({
-    family: 'qwen', tokensPerFrame: 576, pxPerToken: 32, audioRate: 12.5,
+    family: 'qwen', tokensPerFrame: 288, pxPerToken: 32, audioRate: 12.5,
     nativeVideo: Object.freeze({ fps: 2, minFrames: 4, maxFrames: 768, maxVisionTokens: 12288, perFrameCap: 2040, stampPerPair: 7 }),
 });
 export const DEFAULT_PROFILE = Object.freeze({
@@ -106,7 +106,7 @@ function dimensionFor(perFrame, current, tokensPerFrame, px) {
  *   (the audio alone is over budget); the plan then sends one frame.
  */
 export function planFrames(p) {
-    const fps0 = Number(p.fps) > 0 ? Number(p.fps) : 1;
+    const fpsAsked = Number(p.fps) > 0 ? Number(p.fps) : 1;
     const max0 = Math.max(1, Math.round(Number(p.maxFrames) || 1));
     const dim0 = Math.max(1, Math.round(Number(p.maxDimension) || 512));
     const tpf = Number(p.tokensPerFrame) || 0;
@@ -114,6 +114,9 @@ export function planFrames(p) {
     const rate = Number(p.audioRate) > 0 ? Number(p.audioRate) : AUDIO_TOKENS_PER_S;
     const budget = Number(p.budget);
     const dur = Number(p.durationS) > 0 ? Number(p.durationS) : null;
+    // E4: when fps x duration is over maxFrames, ffmpeg's -frames:v would keep only the clip's
+    // start; lower fps so the maxFrames frames span the whole clip.
+    const fps0 = dur && budget > 0 && Math.ceil(dur * fpsAsked) > max0 ? (Math.floor((max0 / dur) * 1000) / 1000 || 0.001) : fpsAsked;
     const aTok = p.withAudio ? audioTokens(dur, rate) : 0;
     const out = (fps, maxFrames, maxDimension, reduced) => {
         const frames = naturalFrameCount(dur, fps, maxFrames);
@@ -122,7 +125,7 @@ export function planFrames(p) {
         return { fps, maxFrames, maxDimension, frames, frameTokens: fTok, audioTokens: aTok, tokens,
             budget: Number.isFinite(budget) ? budget : null, fits: !Number.isFinite(budget) || tokens <= budget, reduced };
     };
-    const first = out(fps0, max0, dim0, []);
+    const first = out(fps0, max0, dim0, fps0 < fpsAsked ? [`fps ${fpsAsked} → ${fps0}`] : []);
     if (!Number.isFinite(budget) || budget <= 0 || first.fits) return first;
 
     const room = budget - aTok;
@@ -147,7 +150,7 @@ export function planFrames(p) {
     if (dur && n < n0) fps = Math.min(fps0, Math.floor((n / dur) * 1000) / 1000 || 0.001);
     const reduced = [];
     if (n < n0) reduced.push(`frames ${n0} → ${n}`);
-    if (fps < fps0) reduced.push(`fps ${fps0} → ${fps}`);
+    if (fps < fpsAsked) reduced.push(`fps ${fpsAsked} → ${fps}`);
     if (dim < dim0) reduced.push(`frame width ${dim0} → ${dim} px`);
     const res = out(fps, n, dim, reduced);
     // Keep the frame count exact even if fps rounding would sample one more.
