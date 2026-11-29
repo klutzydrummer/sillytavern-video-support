@@ -51,7 +51,8 @@ import { itemHandle } from './queue.js';
 import { REGEN_CHOICES, dropdownOptions, resolveMediaModel } from './media-models.js';
 import { ROUTING_DOSSIER, ROUTING_DIRECT, routingMode, injectTiers, progressText, requeryBarModel,
     itemCardModel, parseQuestionLines, rpVisionHint, routingStatus, dossierOffNotice, directSendWarning,
-    dataUrlBytes, rateLimitOk, DIRECT_WARN_MB } from './protocol-view.js';
+    dataUrlBytes, rateLimitOk, DIRECT_WARN_MB, messageVideo, cardItemFor, dossierCardModel, dossierText, truncateText,
+    CARD_CLICK_GAP_MS } from './protocol-view.js';
 
 const SETTINGS_KEY = 'videoSupport';
 
@@ -162,6 +163,7 @@ function renderRoutingUI() {
     $('#video_support_encoding_hint').text(st.reason === 'direct'
         ? 'Under Direct the video goes to the chat model with every reply that owns it, encoded as chosen here. This does not route anything to the box; for that, set Routing to Dossier.'
         : 'Under Dossier the video goes once to the media model through the box, encoded as chosen here. The chat model gets text, plus key frames if enabled below.');
+    refreshCards();
 }
 
 function bindSettingsEvents() {
@@ -674,6 +676,7 @@ async function onMessageSent(messageId) {
         msg.extra.media.push({ type: 'video', url, title: fileName, source: 'upload' });
         await saveChatConditional();
         console.debug('[VideoSupport] Saved video to message', messageId);
+        renderCard(Number(messageId));
     }
 
     pendingVideo = null;
@@ -939,7 +942,11 @@ async function startFirstPass({ url, title, messageId, dataUrl }) {
     const { hex: id } = await sha256(bytes);
     await protocol.registerItem({ id, title, mediaUrl: url, messageId });
     renderItems();
-    const r = await protocol.ensureDossier(id);
+    return reportFirstPass(await protocol.ensureDossier(id));
+}
+
+/** Toasts for a first-pass result (send path and the card's Make dossier). */
+function reportFirstPass(r) {
     if (r.status === 'failed') toastr.error(r.error || 'Media pass failed', 'Video Support');
     else if (r.status === 'stale') toastr.warning('Using a stale dossier (media model projector changed). Regenerate to refresh.', 'Video Support');
     if (r.badge) toastr.warning(`Dossier saved; ${r.badge}.`, 'Video Support');
@@ -1082,6 +1089,7 @@ function badgeEl(b) {
 }
 
 function renderItems() {
+    refreshCards();
     const box = $('#video_support_items');
     if (!box.length) return;
     let list = [];
@@ -1117,6 +1125,134 @@ function renderItems() {
                 .on('click', () => { if (framesRequested.has(id)) framesRequested.delete(id); else framesRequested.set(id, null); renderItems(); }));
         }
         box.append(row);
+    }
+}
+
+// --- Dossier card in the chat message that holds a video (Fold 23, option A) ---
+// Pure parts: protocol-view.js (dossierCardModel, dossierText, truncateText; node tests).
+// The card is updated in place: no message re-render, no extra <video>, no data-URL copy;
+// the full dossier text is built only while expanded. Live ST / TauriTavern behaviour,
+// the event timing and the .mes[mesid] selector are unverified [U].
+
+const cardQueued = new Set();   // video urls waiting for the shared first-pass slot
+const cardClickAt = new Map();  // video url → last Make dossier click (ms)
+const cardErrors = new Map();   // video url → error before the item existed (hash/read failed)
+
+function messageBlock(messageId) {
+    return $(`#chat .mes[mesid="${messageId}"]`);
+}
+
+/** Add (or update) the card on one message; removes it when the message has no video. */
+function renderCard(messageId) {
+    const mes = messageBlock(messageId);
+    if (!mes.length) return;
+    const vid = messageVideo(chat[messageId]);
+    let card = mes.find('.video-support-card');
+    if (!vid) { card.remove(); return; }
+    if (!card.length) {
+        card = $('<div>', { class: 'video-support-card' });
+        const head = $('<div>', { class: 'video-support-card-head' });
+        // Thumbnail only from a poster ST already set on its own player; never a second <video>.
+        const poster = mes.find('video').first().attr('poster');
+        if (poster) head.append($('<img>', { class: 'video-support-card-thumb', src: poster, alt: '' }));
+        head.append($('<span>', { class: 'video-support-card-title' }), badgeEl({ text: '', tone: 'neutral' }));
+        head.append($('<button>', { class: 'menu_button video-support-card-run' }).on('click', () => makeDossierFromCard(Number(messageId))));
+        card.append(head, $('<small>', { class: 'video-support-hint video-support-card-detail' }));
+        const text = $('<div>', { class: 'video-support-card-text' });
+        const toggle = $('<a>', { class: 'video-support-card-toggle', href: 'javascript:void(0)' }).on('click', () => {
+            card.data('expanded', !card.data('expanded'));
+            card.data('shownVersion', null);
+            updateCard(card, Number(messageId));
+        });
+        card.append(text, toggle);
+        const block = mes.find('.mes_block');
+        (block.length ? block : mes).append(card);
+    }
+    updateCard(card, Number(messageId));
+}
+
+function updateCard(card, messageId) {
+    const vid = messageVideo(chat[messageId]);
+    if (!vid) { card.remove(); return; }
+    let found = null;
+    try { found = cardItemFor(dossierStore.listItems(), vid.url); } catch { found = null; }
+    const st = found ? itemStatus.get(found.id) || null : (cardErrors.has(vid.url) ? { error: cardErrors.get(vid.url) } : null);
+    const vm = dossierCardModel({ routing: routingStatus(settings()), item: found?.item || null, st, queued: cardQueued.has(vid.url) });
+    card.find('.video-support-card-title').text(found?.item?.title || vid.title);
+    card.find('.video-support-badge').first().text(vm.badge.text).attr('class', `video-support-badge tone-${vm.badge.tone}`);
+    card.find('.video-support-card-detail').text(vm.detail).toggle(!!vm.detail);
+    const btn = card.find('.video-support-card-run');
+    btn.toggle(!!vm.button);
+    if (vm.button) btn.text(vm.button.label).prop('disabled', !vm.button.enabled).attr('title', vm.button.title);
+    const text = card.find('.video-support-card-text');
+    const toggle = card.find('.video-support-card-toggle');
+    const v = vm.active && vm.hasText ? found.item.versions[0] : null;
+    if (!v) { text.empty().hide(); toggle.hide(); return; }
+    const expanded = !!card.data('expanded');
+    // Rebuild the text only when the version or the expanded state changed.
+    const key = `${v.version_id}|${expanded}|${v.provenance?.requeries?.length || 0}`;
+    if (card.data('shownVersion') !== key) {
+        const full = dossierText(v.dossier);
+        const t = expanded ? { text: full, truncated: false } : truncateText(full);
+        text.text(t.text);
+        toggle.text(expanded ? 'Show less' : 'Show full dossier').toggle(expanded || t.truncated);
+        card.data('shownVersion', key);
+    }
+    text.show();
+}
+
+/** Update the cards already in the DOM (store and status changes). */
+function refreshCards() {
+    $('#chat .video-support-card').each((_, el) => {
+        const id = Number($(el).closest('.mes').attr('mesid'));
+        if (Number.isFinite(id)) updateCard($(el), id);
+    });
+}
+
+/** Cards for every rendered message with a video (chat load, older messages loaded). */
+function renderAllCards() {
+    if (!Array.isArray(chat)) return;
+    for (let i = 0; i < chat.length; i++) if (messageVideo(chat[i])) renderCard(i);
+}
+
+/**
+ * "Make dossier": the send path's first pass (startFirstPass / ensureDossier) without a
+ * generation. Waits for a pass in progress (shared slot, shown as "queued"), and is
+ * tracked as firstPass so a chat reply sent meanwhile waits for it. Note the first pass
+ * includes the question pass on the RP model (generateRaw); no chat message is made.
+ */
+async function makeDossierFromCard(messageId) {
+    if (!protocolActive()) { refreshCards(); return; }
+    const msg = chat[messageId];
+    const vid = messageVideo(msg);
+    if (!vid || cardQueued.has(vid.url)) return;
+    if (!rateLimitOk(cardClickAt.get(vid.url), Date.now(), CARD_CLICK_GAP_MS)) return;
+    cardClickAt.set(vid.url, Date.now());
+    let found = cardItemFor(dossierStore.listItems(), vid.url);
+    if (found && itemStatus.get(found.id)?.busy) return;
+    cardErrors.delete(vid.url);
+    if (found) itemStatus.set(found.id, null);
+    cardQueued.add(vid.url);
+    refreshCards();
+    try {
+        while (firstPass) await firstPass;
+    } finally {
+        cardQueued.delete(vid.url);
+    }
+    found = cardItemFor(dossierStore.listItems(), vid.url);
+    const run = found
+        ? protocol.ensureDossier(found.id).then(reportFirstPass)
+        : startFirstPass({ url: vid.url, title: vid.title, messageId, dataUrl: vid.url });
+    trackFirstPass(run);
+    try {
+        await run;
+    } catch (err) {
+        const text = String(err?.message || err);
+        cardErrors.set(vid.url, text);
+        toastr.error(text, 'Video Support');
+    } finally {
+        transcriptCache.clear();
+        renderItems();
     }
 }
 
@@ -1450,6 +1586,13 @@ jQuery(async () => {
     eventSource.on(event_types.MESSAGE_SENT, onMessageSent);
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
+    // Dossier card [U]: event timing in a live ST / TauriTavern is unverified; each is guarded.
+    for (const ev of ['USER_MESSAGE_RENDERED', 'MESSAGE_UPDATED', 'MESSAGE_EDITED', 'MESSAGE_SWIPED']) {
+        if (event_types[ev]) eventSource.on(event_types[ev], (id) => { if (Number.isFinite(Number(id))) setTimeout(() => renderCard(Number(id)), 0); });
+    }
+    for (const ev of ['CHAT_LOADED', 'CHAT_CHANGED', 'MORE_MESSAGES_LOADED']) {
+        if (event_types[ev]) eventSource.on(event_types[ev], () => setTimeout(renderAllCards, 0));
+    }
     eventSource.on(event_types.GENERATION_STARTED, (type, _params, dryRun) => {
         currentGenType = type || 'normal';
         currentGenDryRun = !!dryRun;

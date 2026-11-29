@@ -10,6 +10,7 @@ import { itemHandle } from './queue.js';
 import { dropdownOptions, itemBadges } from './media-models.js';
 import { formatDollars } from './estimate.js';
 import { rtrExtras } from './rtr-client.js';
+import { fmtTime } from './tiers.js';
 
 export const ROUTING_DOSSIER = 'dossier';
 export const ROUTING_DIRECT = 'direct';
@@ -182,4 +183,101 @@ export function itemCardModel({ id, item, lookup = null, busy = null, error = nu
 /** Parse the Ask/Regenerate dialog's question box: one question per line. */
 export function parseQuestionLines(text, max = 8) {
     return String(text || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, max);
+}
+
+// --- Dossier card in the chat message that holds a video (Fold 23, option A) ---
+
+export const CARD_NONE = 'none';
+export const CARD_QUEUED = 'queued';
+export const CARD_EXTRACTING = 'extracting';
+export const CARD_READY = 'ready';
+export const CARD_FAILED = 'failed';
+
+/** Collapsed dossier text length on the card, in characters. */
+export const CARD_PREVIEW_CHARS = 280;
+
+/** Gap between two "Make dossier" clicks on the same video. */
+export const CARD_CLICK_GAP_MS = 3000;
+
+const CARD_BADGES = {
+    [CARD_NONE]: { text: 'no dossier yet', tone: 'neutral' },
+    [CARD_QUEUED]: { text: 'queued', tone: 'info' },
+    [CARD_EXTRACTING]: { text: 'extracting', tone: 'info' },
+    [CARD_READY]: { text: 'ready', tone: 'good' },
+    [CARD_FAILED]: { text: 'failed', tone: 'bad' },
+};
+
+/** The first video in a chat message's extra.media: {url, title} or null. */
+export function messageVideo(msg) {
+    const m = Array.isArray(msg?.extra?.media) ? msg.extra.media.find(x => x?.type === 'video' && x.url) : null;
+    return m ? { url: m.url, title: m.title || 'video' } : null;
+}
+
+/** The stored item for a video URL: {id, item} or null. */
+export function cardItemFor(list, url) {
+    if (!url) return null;
+    return (list || []).find(x => x?.item?.media_url === url) || null;
+}
+
+/**
+ * Card status from the dossier item and the per-item status.
+ * Order: queued (waiting for the shared first-pass slot) > extracting (busy) >
+ * failed (error) > ready (a version) > none. A running pass hides an older error.
+ * @param {{item?: object|null, st?: object|null, queued?: boolean}} s
+ */
+export function dossierCardStatus({ item = null, st = null, queued = false } = {}) {
+    if (queued) return CARD_QUEUED;
+    if (st?.busy) return CARD_EXTRACTING;
+    if (st?.error) return CARD_FAILED;
+    if (item?.versions?.length) return CARD_READY;
+    return CARD_NONE;
+}
+
+/** Plain text of a stored dossier summary (speech is not stored here, so it is absent). */
+export function dossierText(dossier) {
+    const d = dossier && typeof dossier === 'object' ? dossier : {};
+    const out = [];
+    if (d.summary) out.push(String(d.summary).trim());
+    const list = (k) => (Array.isArray(d[k]) ? d[k] : []);
+    if (list('anticipatory').length) out.push(list('anticipatory').map(x => `- ${x}`).join('\n'));
+    for (const a of list('answers')) out.push(`Q: ${a?.question || a?.id || '?'}\nA: ${a?.answer ?? ''}`);
+    if (list('uncertain').length) out.push(list('uncertain').map(x => `Uncertain: ${x}`).join('\n'));
+    const tl = list('timeline').filter(e => e && e.kind !== 'speech').map(e => {
+        const span = Number.isFinite(e.t1) ? `${fmtTime(e.t0)}-${fmtTime(e.t1)}` : fmtTime(e.t0);
+        return `[${span}] ${e.kind || ''}${e.speaker ? ` ${e.speaker}:` : ''} ${e.text || ''}`.replace(/\s+/g, ' ').trim();
+    });
+    if (tl.length) out.push(tl.join('\n'));
+    return out.filter(Boolean).join('\n\n');
+}
+
+/** Collapsed text: at most `max` characters, cut at a word when one is near. */
+export function truncateText(s, max = CARD_PREVIEW_CHARS) {
+    const t = String(s || '');
+    if (t.length <= max) return { text: t, truncated: false };
+    let cut = t.slice(0, max);
+    const sp = cut.lastIndexOf(' ');
+    if (sp > max * 0.6) cut = cut.slice(0, sp);
+    return { text: `${cut.trimEnd()}…`, truncated: true };
+}
+
+/**
+ * View model of the card. Dossier off (Direct, or no RTR URL) → the routing badge's
+ * reason and no button. Otherwise the status badge, the busy or error detail, and a
+ * "Make dossier" / "Retry" button, disabled while queued or extracting.
+ * The dossier text itself is not in the model: index.js builds it only on expand.
+ * @param {{routing: ReturnType<typeof routingStatus>, item?: object|null, st?: object|null, queued?: boolean}} s
+ */
+export function dossierCardModel({ routing, item = null, st = null, queued = false }) {
+    if (!routing?.dossierActive) {
+        return { active: false, status: null, badge: routing?.badge || { text: 'Dossier: off', tone: 'bad' }, detail: '', button: null, hasText: false };
+    }
+    const status = dossierCardStatus({ item, st, queued });
+    const detail = status === CARD_QUEUED ? 'waiting for the media pass in progress'
+        : status === CARD_EXTRACTING ? String(st?.busy?.label || '')
+            : status === CARD_FAILED ? String(st?.error || 'media pass failed') : '';
+    const busy = status === CARD_QUEUED || status === CARD_EXTRACTING;
+    const button = status === CARD_READY ? null
+        : { label: status === CARD_FAILED ? 'Retry' : 'Make dossier', enabled: !busy,
+            title: 'Send this video to the media model now; no chat reply is generated' };
+    return { active: true, status, badge: CARD_BADGES[status], detail, button, hasText: !!item?.versions?.length };
 }
