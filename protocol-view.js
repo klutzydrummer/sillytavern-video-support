@@ -19,6 +19,61 @@ export function routingMode(globalSettings) {
     return globalSettings?.routing === ROUTING_DIRECT ? ROUTING_DIRECT : ROUTING_DOSSIER;
 }
 
+/** Default size above which a video on the direct path gets a toast (Option C). */
+export const DIRECT_WARN_MB = 10;
+
+/**
+ * What the Routing selector actually does with the current settings.
+ * Dossier needs routing = dossier AND a non-empty RTR URL; otherwise media goes direct.
+ * @returns {{dossierActive: boolean, reason: 'dossier'|'no-rtr-url'|'direct', badge: {text: string, tone: 'good'|'bad'|'info'}}}
+ */
+export function routingStatus(globalSettings) {
+    const mode = routingMode(globalSettings);
+    if (mode === ROUTING_DIRECT) {
+        return { dossierActive: false, reason: 'direct', badge: { text: 'Direct: media re-sent to the chat model', tone: 'info' } };
+    }
+    if (!String(globalSettings?.rtrBaseUrl ?? '').trim()) {
+        return { dossierActive: false, reason: 'no-rtr-url', badge: { text: 'Dossier: off (no RTR URL)', tone: 'bad' } };
+    }
+    return { dossierActive: true, reason: 'dossier', badge: { text: 'Dossier: on', tone: 'good' } };
+}
+
+/** Once-per-session toast text for the first media send while Dossier is chosen but off; else null. */
+export function dossierOffNotice(status) {
+    if (status?.reason !== 'no-rtr-url') return null;
+    return 'Routing is Dossier, but the RTR URL is empty, so this video goes directly to the chat model (no dossier). Set the RTR URL in Video Support settings to use the box.';
+}
+
+/**
+ * Option C: toast text when a video above `limitMb` is about to go on the direct path; else null.
+ * Exactly `limitMb` MB does not warn.
+ */
+export function directSendWarning(sizeBytes, status, limitMb = DIRECT_WARN_MB) {
+    if (!status || status.dossierActive) return null;
+    const size = Number(sizeBytes);
+    const limit = Number(limitMb);
+    if (!Number.isFinite(size) || !Number.isFinite(limit) || size <= limit * 1048576) return null;
+    const mb = Math.round(size / 1048576 * 10) / 10;
+    const fix = status.reason === 'no-rtr-url' ? 'set an RTR URL' : 'set Routing = Dossier and an RTR URL';
+    return `Video (${mb} MB) sent directly to the chat model, not as a dossier; ${fix}.`;
+}
+
+/** Decoded size of a base64 data URL in bytes (0 for anything else, e.g. a stored path). */
+export function dataUrlBytes(dataUrl) {
+    const s = String(dataUrl || '');
+    if (!s.startsWith('data:')) return 0;
+    const i = s.indexOf(',');
+    if (i < 0) return 0;
+    const b64 = s.slice(i + 1);
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor(b64.length * 3 / 4) - pad);
+}
+
+/** Rate limit: true when at least `gapMs` passed since `lastAt` (null/undefined = never). */
+export function rateLimitOk(lastAt, now, gapMs) {
+    return lastAt == null || now - lastAt >= gapMs;
+}
+
 /**
  * Put the tiers into a chat-completions body (Q26a: text only, never media).
  * T0 → a system message right after the leading system block; T1/T2/F → a system

@@ -176,3 +176,4 @@
     width: 100%;
     margin: 0;
 }
+#video_support_routing_badge { display: inline-block; margin: 2px 0; font-weight: bold; }

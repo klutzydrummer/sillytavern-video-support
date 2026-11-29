@@ -78,3 +78,54 @@ test('F-B: rpVisionHint is advice only; the setting stays the authority', () => 
     assert.equal(rpVisionHint({ rpVision: false, rpAcceptsImages: false }), null);
     assert.equal(rpVisionHint({ rpVision: null, rpAcceptsImages: true }), null, 'older RTR: no hint');
 });
+
+test('routingStatus: dossier needs an RTR URL; direct is explicit', async () => {
+    const { routingStatus } = await import('./protocol-view.js');
+    assert.deepEqual(routingStatus({ routing: 'dossier', rtrBaseUrl: '' }),
+        { dossierActive: false, reason: 'no-rtr-url', badge: { text: 'Dossier: off (no RTR URL)', tone: 'bad' } });
+    assert.equal(routingStatus({ routing: 'dossier', rtrBaseUrl: '   ' }).reason, 'no-rtr-url', 'whitespace URL counts as empty');
+    assert.equal(routingStatus({}).reason, 'no-rtr-url', 'defaults: dossier with no URL');
+    const on = routingStatus({ routing: 'dossier', rtrBaseUrl: 'https://box' });
+    assert.equal(on.dossierActive, true);
+    assert.equal(on.reason, 'dossier');
+    assert.equal(on.badge.tone, 'good');
+    const d = routingStatus({ routing: 'direct', rtrBaseUrl: 'https://box' });
+    assert.equal(d.dossierActive, false, 'direct ignores the URL');
+    assert.equal(d.reason, 'direct');
+});
+
+test('dossierOffNotice: only for Dossier chosen with no RTR URL', async () => {
+    const { routingStatus, dossierOffNotice } = await import('./protocol-view.js');
+    assert.match(dossierOffNotice(routingStatus({ routing: 'dossier', rtrBaseUrl: '' })), /RTR URL is empty.*directly to the chat model/);
+    assert.equal(dossierOffNotice(routingStatus({ routing: 'dossier', rtrBaseUrl: 'https://box' })), null);
+    assert.equal(dossierOffNotice(routingStatus({ routing: 'direct' })), null);
+    assert.equal(dossierOffNotice(null), null);
+});
+
+test('directSendWarning: big video on the direct path, strict > limit', async () => {
+    const { routingStatus, directSendWarning, DIRECT_WARN_MB } = await import('./protocol-view.js');
+    const MB = 1048576;
+    const off = routingStatus({ routing: 'dossier', rtrBaseUrl: '' });
+    const direct = routingStatus({ routing: 'direct' });
+    const on = routingStatus({ routing: 'dossier', rtrBaseUrl: 'https://box' });
+    assert.equal(DIRECT_WARN_MB, 10);
+    assert.equal(directSendWarning(10 * MB, direct), null, 'exactly 10 MB does not warn');
+    assert.match(directSendWarning(10 * MB + 1, direct), /sent directly to the chat model, not as a dossier; set Routing = Dossier and an RTR URL/);
+    assert.match(directSendWarning(25 * MB, off), /25 MB.*set an RTR URL\.$/);
+    assert.equal(directSendWarning(2 * MB, direct), null, 'small video');
+    assert.equal(directSendWarning(500 * MB, on), null, 'dossier active never warns');
+    assert.equal(directSendWarning(6 * MB, direct, 5) !== null, true, 'custom limit');
+    assert.equal(directSendWarning(NaN, direct), null);
+    assert.equal(directSendWarning(20 * MB, null), null);
+});
+
+test('dataUrlBytes and rateLimitOk', async () => {
+    const { dataUrlBytes, rateLimitOk } = await import('./protocol-view.js');
+    const buf = Buffer.from('hello world!!');
+    assert.equal(dataUrlBytes(`data:video/mp4;base64,${buf.toString('base64')}`), buf.length);
+    assert.equal(dataUrlBytes(`data:video/mp4;base64,${Buffer.from('ab').toString('base64')}`), 2);
+    assert.equal(dataUrlBytes('/user/files/v.mp4'), 0);
+    assert.equal(rateLimitOk(null, 1000, 60000), true);
+    assert.equal(rateLimitOk(1000, 60999, 60000), false);
+    assert.equal(rateLimitOk(1000, 61000, 60000), true);
+});

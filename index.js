@@ -50,7 +50,8 @@ import { buildCapsule, buildMediaParts, mediaSeconds } from './prompts.js';
 import { itemHandle } from './queue.js';
 import { REGEN_CHOICES, dropdownOptions, resolveMediaModel } from './media-models.js';
 import { ROUTING_DOSSIER, ROUTING_DIRECT, routingMode, injectTiers, progressText, requeryBarModel,
-    itemCardModel, parseQuestionLines, rpVisionHint } from './protocol-view.js';
+    itemCardModel, parseQuestionLines, rpVisionHint, routingStatus, dossierOffNotice, directSendWarning,
+    dataUrlBytes, rateLimitOk, DIRECT_WARN_MB } from './protocol-view.js';
 
 const SETTINGS_KEY = 'videoSupport';
 
@@ -136,6 +137,7 @@ function applySettingsToUI() {
     $('#video_support_gpu_label').val(settings().gpuLabel);
     renderProtocolSettings();
     renderRpVisionHint();
+    renderRoutingUI();
     toggleFrontendOptions();
     updateTokenEstimate();
 }
@@ -149,11 +151,27 @@ function toggleFrontendOptions() {
     $('#video_support_frontend_options').toggle(settings().mode === 'frontend');
 }
 
+/**
+ * Routing badge, and the Video encoding select only under Direct (Fold 19, option A).
+ * Under Dossier the stored encoding still decides how the video reaches the media model.
+ */
+function renderRoutingUI() {
+    const st = routingStatus(settings());
+    $('#video_support_routing_badge').text(st.badge.text)
+        .removeClass('tone-good tone-bad tone-info').addClass(`tone-${st.badge.tone}`);
+    const direct = st.reason === 'direct';
+    $('#video_support_encoding_direct').toggle(direct);
+    const enc = settings().mode === 'frontend' ? 'frames and audio extracted in the browser' : 'the video file, decoded on the box';
+    $('#video_support_encoding_dossier_note').toggle(!direct)
+        .text(`Dossier: the video goes once to the media model on the box as ${enc} (switch Routing to Direct to change this). The chat model gets text, plus key frames if enabled below.`);
+}
+
 function bindSettingsEvents() {
     $('#video_support_mode').on('change', function () {
         settings().mode = $(this).val();
         saveSettingsDebounced();
         toggleFrontendOptions();
+        renderRoutingUI();
     });
     $('#video_support_fps').on('input', function () {
         settings().fps = Math.max(0.1, Math.min(30, Number($(this).val()) || DEFAULTS.fps));
@@ -209,11 +227,13 @@ function bindSettingsEvents() {
     $('#video_support_routing').on('change', function () {
         settings().routing = $(this).val() === ROUTING_DIRECT ? ROUTING_DIRECT : ROUTING_DOSSIER;
         saveSettingsDebounced();
+        renderRoutingUI();
         renderItems();
     });
     $('#video_support_rtr_url').on('change', function () {
         settings().rtrBaseUrl = String($(this).val()).trim();
         saveSettingsDebounced();
+        renderRoutingUI();
         renderItems();
     });
     $('#video_support_gpu_label').on('change', function () {
@@ -506,6 +526,7 @@ function patchFetch() {
             if (videoUrl) {
                 try {
                     const dataUrl = await resolveVideoDataUrl(videoUrl);
+                    warnDirectSend(dataUrl);
                     if (settings().mode === 'frontend') {
                         const frames = await getFramesForVideo(videoUrl, dataUrl);
                         if (frames.length > 0) {
@@ -531,6 +552,31 @@ function patchFetch() {
 }
 
 let originalFetchRef = null;
+
+/** Session state for the direct-path toasts (Fold 19, A + C). */
+const directWarn = { dossierOffShown: false, lastBigAt: null };
+const DIRECT_WARN_GAP_MS = 60000;
+
+/** Toasts when media takes the direct path: Dossier-off once per session; a big video at most once a minute. */
+function warnDirectSend(dataUrl) {
+    try {
+        const st = routingStatus(settings());
+        const off = dossierOffNotice(st);
+        if (off && !directWarn.dossierOffShown) {
+            directWarn.dossierOffShown = true;
+            directWarn.lastBigAt = Date.now(); // this toast already says it goes direct
+            toastr.warning(off, 'Video Support', { timeOut: 15000 });
+            return;
+        }
+        const big = directSendWarning(dataUrlBytes(dataUrl), st, DIRECT_WARN_MB);
+        if (big && rateLimitOk(directWarn.lastBigAt, Date.now(), DIRECT_WARN_GAP_MS)) {
+            directWarn.lastBigAt = Date.now();
+            toastr.warning(big, 'Video Support', { timeOut: 10000 });
+        }
+    } catch (err) {
+        console.warn('[VideoSupport] Direct-send warning failed:', err);
+    }
+}
 
 /** Only the Custom (OpenAI-compatible) source gets video; other chat-completion sources are left alone. */
 function isCustomSource(body) {
@@ -784,7 +830,7 @@ function maybeAutoContinue() {
 }
 
 function protocolActive() {
-    return routingMode(settings()) === ROUTING_DOSSIER && !!String(settings().rtrBaseUrl || '').trim();
+    return routingStatus(settings()).dossierActive;
 }
 
 function chatLayer(create = false) {
@@ -1261,15 +1307,29 @@ function createSettingsUI() {
             </div>
             <div class="inline-drawer-content">
                 <div class="video-support-setting">
-                    <label for="video_support_mode">Processing Mode</label>
-                    <select id="video_support_mode" class="text_pole">
-                        <option value="backend">Backend (send raw video)</option>
-                        <option value="frontend">Frontend (extract frames)</option>
+                    <label for="video_support_routing">Routing</label>
+                    <select id="video_support_routing" class="text_pole">
+                        <option value="dossier">Dossier via box (recommended)</option>
+                        <option value="direct">Direct to chat model</option>
                     </select>
-                    <small class="video-support-hint">
-                        Backend sends the video file for the server to decode.
-                        Frontend extracts JPEG frames in the browser and sends them as images.
-                    </small>
+                    <span id="video_support_routing_badge" class="video-support-badge"></span>
+                    <small class="video-support-hint">Dossier sends each video once to a media model through the RTR router on the box and gives the chat model a text dossier afterwards. It needs the RTR URL below; while it is empty, media goes direct. Direct re-sends the media to the chat model every reply.</small>
+                </div>
+                <div class="video-support-setting">
+                    <label for="video_support_rtr_url">RTR URL</label>
+                    <input type="text" id="video_support_rtr_url" class="text_pole" placeholder="https://your-box" />
+                    <small class="video-support-hint">Base URL of the GPU box, the same one the chat API uses, without /v1. The extension adds /v1/chat/completions with model "media-dossier", and the box's guard passes that to the media router (RTR). The browser calls it directly, so the box must allow your SillyTavern origin (see LLAMACPP_SETUP.md).</small>
+                </div>
+                <div class="video-support-setting">
+                    <div id="video_support_encoding_direct" style="display:none;">
+                        <label for="video_support_mode">Video encoding</label>
+                        <select id="video_support_mode" class="text_pole">
+                            <option value="backend">Send the video file (server decodes)</option>
+                            <option value="frontend">Extract frames in the browser</option>
+                        </select>
+                        <small class="video-support-hint">How Direct sends the video to the chat model. This does not route anything to the box; for that, set Routing to Dossier.</small>
+                    </div>
+                    <small id="video_support_encoding_dossier_note" class="video-support-hint"></small>
                 </div>
                 <div id="video_support_frontend_options" style="display:none;">
                     <hr>
@@ -1303,17 +1363,17 @@ function createSettingsUI() {
                 <div class="video-support-setting">
                     <label for="video_support_max_upload_mb">Max video size (MB)</label>
                     <input type="number" id="video_support_max_upload_mb" class="text_pole" min="1" max="2048" step="1" />
-                    <small class="video-support-hint">Larger files are refused. Videos are saved as ST uploaded files; backend mode sends the whole file (base64, +33%) through ST and any tunnel.</small>
+                    <small class="video-support-hint">Larger files are refused. Videos are saved as ST uploaded files; "Send the video file" sends the whole file (base64, +33%) through ST and any tunnel. Direct routing warns for videos over 10 MB.</small>
                 </div>
                 <div class="video-support-setting">
                     <label for="video_support_cdn_base">ffmpeg.wasm source (npm-layout base URL)</label>
                     <input type="text" id="video_support_cdn_base" class="text_pole" />
-                    <small class="video-support-hint">Frontend mode downloads ffmpeg.wasm (~30 MB) from here on first use. Default is jsDelivr (needs browser internet). To avoid the CDN, self-host @ffmpeg/ffmpeg 0.12.15, @ffmpeg/util 0.12.1 and @ffmpeg/core 0.12.9 in an npm-style folder and point this at it. Reload ffmpeg by changing the value.</small>
+                    <small class="video-support-hint">"Extract frames in the browser" downloads ffmpeg.wasm (~30 MB) from here on first use. Default is jsDelivr (needs browser internet). To avoid the CDN, self-host @ffmpeg/ffmpeg 0.12.15, @ffmpeg/util 0.12.1 and @ffmpeg/core 0.12.9 in an npm-style folder and point this at it. Reload ffmpeg by changing the value.</small>
                 </div>
                 <div class="video-support-setting">
                     <label class="checkbox_label" for="video_support_send_audio">
                         <input type="checkbox" id="video_support_send_audio" />
-                        Also send the video's audio (direct routing, frontend mode)
+                        Also send the video's audio (Direct routing, frames in the browser)
                     </label>
                     <small class="video-support-hint">Decodes the soundtrack in the browser (mono, 16 kHz WAV) and sends it as an input_audio part after the frames. Only for audio-capable models (e.g. LFM3-Omni); other servers may reject it. Adds about 2 MB of base64 per minute. Dossier routing ignores this box and always sends the audio to the media model, because the transcript and timeline need it.</small>
                 </div>
@@ -1325,19 +1385,6 @@ function createSettingsUI() {
                     <small class="video-support-hint">Log frame sizes to console and show first extracted frame as a preview overlay.</small>
                 </div>
                 <hr>
-                <div class="video-support-setting">
-                    <label for="video_support_routing">Media routing</label>
-                    <select id="video_support_routing" class="text_pole">
-                        <option value="dossier">Dossier (media model once, text after)</option>
-                        <option value="direct">Direct (re-send media every reply)</option>
-                    </select>
-                    <small class="video-support-hint">Dossier mode sends each video once to a media model through the RTR router and gives the roleplay model a text dossier afterwards. It needs the RTR URL below; with no URL the direct path is used.</small>
-                </div>
-                <div class="video-support-setting">
-                    <label for="video_support_rtr_url">RTR URL</label>
-                    <input type="text" id="video_support_rtr_url" class="text_pole" placeholder="https://your-box" />
-                    <small class="video-support-hint">Base URL of the GPU box, the same one the chat API uses, without /v1. The extension adds /v1/chat/completions with model "media-dossier", and the box's guard passes that to the media router (RTR). The browser calls it directly, so the box must allow your SillyTavern origin (see LLAMACPP_SETUP.md).</small>
-                </div>
                 <div class="video-support-setting">
                     <label for="video_support_gpu_label">GPU label</label>
                     <input type="text" id="video_support_gpu_label" class="text_pole" placeholder="e.g. RTX 4090" />

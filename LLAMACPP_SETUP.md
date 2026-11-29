@@ -1,11 +1,21 @@
 # Video in SillyTavern with llama.cpp — Setup Primer
 
-The extension has two modes. Both only touch the main chat generation request of the **Custom (OpenAI-compatible)** chat-completion source, and only for the user message that owns the video (including its regenerate/swipe). Later turns do not re-send it.
+## Settings at a glance
 
-| Mode | What is sent | Server needs |
+- **Routing** (top of the settings): *Dossier via box (recommended)*, the default, or *Direct to chat model*. Dossier sends each video once to a media model on the box and gives the chat model text (see "Dossier routing and sync" below). Direct sends the media to the chat model itself, as described in the rest of this section.
+- A badge next to Routing shows what will actually happen: "Dossier: on", "Direct: media re-sent to the chat model", or a red **"Dossier: off (no RTR URL)"** when Dossier is chosen but the RTR URL is empty. In that last case media goes direct; the first video you send in a session also shows a toast saying so and telling you to set the RTR URL.
+- **Video encoding** is shown only when Routing is *Direct*: "Send the video file (server decodes)" or "Extract frames in the browser". It chooses how Direct encodes the video and does not route anything to the box. Under *Dossier* the select is hidden and a note shows the stored value instead, because the same value still decides how the video reaches the media model on the box (the file, or frames plus audio extracted in the browser); switch to Direct to change it. The stored setting (`mode`: `backend` / `frontend`) and the stored Routing value (`routing`: `dossier` / `direct`) are unchanged, so saved settings carry over.
+- **Large videos on the direct path:** when a video over 10 MB is about to be sent directly (Routing = Direct, or Dossier with no RTR URL), a toast says it is going to the chat model, not as a dossier, and how to switch. It shows at most once a minute, since Direct re-sends the video on its replies. The 10 MB limit is a constant in `protocol-view.js` (`DIRECT_WARN_MB`), not a setting.
+- These settings changes are checked by unit tests of the pure helpers only; the badge, the hidden select and the toasts have not been tried in a live SillyTavern or TauriTavern yet [U].
+
+## Direct routing: video encoding
+
+With Direct routing there are two encodings. Both only touch the main chat generation request of the **Custom (OpenAI-compatible)** chat-completion source, and only for the user message that owns the video (including its regenerate/swipe). Later turns do not re-send it.
+
+| Video encoding | What is sent | Server needs |
 |---|---|---|
-| Frontend (default) | N JPEG frames as `image_url` parts, extracted in the browser with ffmpeg.wasm | Any vision model that accepts images (e.g. Gemma 4). No video support needed. |
-| Backend | One `input_video` part with a `data:video/mp4;base64,...` URI | llama.cpp build including **PR #27921** (server accepts video as `input_video`/`video_url` and data URIs), on top of mtmd video support (#24269), plus `ffmpeg`/`ffprobe` in the server's PATH |
+| Extract frames in the browser ("frontend", default) | N JPEG frames as `image_url` parts, extracted in the browser with ffmpeg.wasm | Any vision model that accepts images (e.g. Gemma 4). No video support needed. |
+| Send the video file ("backend") | One `input_video` part with a `data:video/mp4;base64,...` URI | llama.cpp build including **PR #27921** (server accepts video as `input_video`/`video_url` and data URIs), on top of mtmd video support (#24269), plus `ffmpeg`/`ffprobe` in the server's PATH |
 
 ```json
 { "type": "image_url",   "image_url":   { "url": "data:image/jpeg;base64,..." } }
@@ -45,7 +55,7 @@ Older builds reject `video_url`/`input_video` with HTTP 400; use frontend mode t
 
 ## Dossier routing and sync
 
-With **Media routing** set to *Dossier* (the default) and an **RTR URL** set, each video goes once to a media model through the RTR router on the GPU box (vastai-llmrunner). The roleplay model then gets a text dossier, never the video or audio again. With *Direct*, or with the RTR URL empty, the extension uses the older path above and re-sends the media.
+With **Routing** set to *Dossier via box* (the default) and an **RTR URL** set, each video goes once to a media model through the RTR router on the GPU box (vastai-llmrunner). The roleplay model then gets a text dossier, never the video or audio again. With *Direct*, or with the RTR URL empty, the extension uses the older path above and re-sends the media.
 
 - **RTR URL:** the base URL of the box, the same one the chat API uses, without `/v1` (for example `https://your-box`). The extension adds `/v1/chat/completions` and sends `model: media-dossier`; on the box, guard passes that request to RTR, which listens on loopback only. There is no separate `/rtr` route.
 - **CORS:** the browser calls this URL directly. Guard now answers the CORS preflight for these requests. By default any origin is allowed, including a phone or another machine running SillyTavern; set the `RTR_CORS_ORIGINS` environment variable on the server to restrict it to a list of origins. This open default is a known issue on the box side and should be locked down later. Whether this works end to end through the current proxy, and on TauriTavern, is still untested [U].
