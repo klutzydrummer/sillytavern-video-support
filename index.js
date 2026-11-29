@@ -3,8 +3,11 @@
  *
  * Two processing modes:
  *   Backend  — sends the raw video as input_video for the server to decode
- *   Frontend — extracts JPEG frames in the browser via <video>+<canvas>,
- *              sends them as a sequence of image_url parts
+ *   Frontend — extracts JPEG frames in the browser with ffmpeg.wasm (terminated
+ *              after each extraction), sends them as a sequence of image_url parts
+ *
+ * The attached clip stays a File/Blob (media-memory.js blob cache); base64 is built
+ * once for the upload and once for an RTR or direct send, never stored inline.
  *
  * Video is stored in extra.media (ST's native format) for persistence.
  * The fetch rewrite reads pendingVideo (current send) or extra.media
@@ -51,8 +54,9 @@ import { itemHandle } from './queue.js';
 import { REGEN_CHOICES, dropdownOptions, resolveMediaModel } from './media-models.js';
 import { ROUTING_DOSSIER, ROUTING_DIRECT, routingMode, injectTiers, progressText, requeryBarModel,
     itemCardModel, parseQuestionLines, rpVisionHint, routingStatus, dossierOffNotice, directSendWarning,
-    dataUrlBytes, rateLimitOk, DIRECT_WARN_MB, messageVideo, cardItemFor, dossierCardModel, dossierText, truncateText,
+    rateLimitOk, DIRECT_WARN_MB, messageVideo, cardItemFor, dossierCardModel, dossierText, truncateText,
     CARD_CLICK_GAP_MS } from './protocol-view.js';
+import { createFFmpegRunner, createBlobCache, base64FromDataUrl, createDataUrlMemo, createIdleGate, shouldAwaitFirstPass } from './media-memory.js';
 
 const SETTINGS_KEY = 'videoSupport';
 
@@ -81,7 +85,7 @@ async function loadExtensionAPIs() {
 }
 
 const DEFAULTS = {
-    mode: 'frontend',
+    mode: 'backend', // E2: the raw file to the media model; no ffmpeg.wasm in the webview. Saved values are kept.
     fps: 1,
     maxDimension: 512,
     maxFrames: 24,
@@ -101,6 +105,9 @@ const DEFAULTS = {
     // P7: key frames to an image-capable RP (dossier mode)
     rpAcceptsImages: false,   // the authority; RTR's rp_vision only drives a hint (P7 #1)
     sendFramesToRp: true,     // master toggle; does nothing while rpAcceptsImages is off
+    // E2 #4: false = the reply goes out at once with the dossiers that exist; a new video's
+    // dossier is used from the next turn. true = the old behaviour (the reply waits for it).
+    waitForDossier: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -133,6 +140,7 @@ function applySettingsToUI() {
     $('#video_support_debug').prop('checked', settings().debug);
     $('#video_support_rp_images').prop('checked', settings().rpAcceptsImages);
     $('#video_support_rp_frames').prop('checked', settings().sendFramesToRp);
+    $('#video_support_wait_dossier').prop('checked', !!settings().waitForDossier);
     $('#video_support_routing').val(routingMode(settings()));
     $('#video_support_rtr_url').val(settings().rtrBaseUrl);
     $('#video_support_gpu_label').val(settings().gpuLabel);
@@ -162,7 +170,7 @@ function renderRoutingUI() {
         .removeClass('tone-good tone-bad tone-info').addClass(`tone-${st.badge.tone}`);
     $('#video_support_encoding_hint').text(st.reason === 'direct'
         ? 'Under Direct the video goes to the chat model with every reply that owns it, encoded as chosen here. This does not route anything to the box; for that, set Routing to Dossier.'
-        : 'Under Dossier the video goes once to the media model through the box, encoded as chosen here. The chat model gets text, plus key frames if enabled below.');
+        : 'Under Dossier the video goes once to the media model through the box, encoded as chosen here. The chat model gets text, plus key frames if enabled below. "Send the video file" (the default) keeps ffmpeg.wasm out of the browser, which matters on phones.');
     refreshCards();
 }
 
@@ -197,7 +205,7 @@ function bindSettingsEvents() {
     });
     $('#video_support_cdn_base').on('change', function () {
         settings().cdnBase = String($(this).val()).trim() || DEFAULT_CDN_BASE;
-        ffmpegInstance = null; // reload from the new location
+        // ffmpeg is loaded per extraction burst and terminated after it, so the next load uses the new location
         saveSettingsDebounced();
     });
     $('#video_support_jpeg_quality').on('input', function () {
@@ -218,6 +226,10 @@ function bindSettingsEvents() {
         settings().sendFramesToRp = $(this).is(':checked');
         saveSettingsDebounced();
         renderItems();
+    });
+    $('#video_support_wait_dossier').on('change', function () {
+        settings().waitForDossier = $(this).is(':checked');
+        saveSettingsDebounced();
     });
     $('#video_support_selftest').on('click', onStorageSelfTest);
     $('#video_support_debug').on('change', function () {
@@ -246,7 +258,11 @@ function bindSettingsEvents() {
 // State
 // ---------------------------------------------------------------------------
 
-/** @type {{ dataUrl: string, fileName: string } | null} */
+/**
+ * The clip staged for the next send. `file` is the picked File (never read into a string);
+ * `upload` resolves to the stored path, `url` is set once it has.
+ * @type {{ file: File, fileName: string, upload: Promise<string>, url: string|null } | null}
+ */
 let pendingVideo = null;
 
 let fetchPatched = false;
@@ -266,11 +282,8 @@ let currentGenDryRun = false;
  * Returns an array of base64 data URL strings.
  */
 
-let ffmpegInstance = null;
-
-async function getFFmpeg() {
-    if (ffmpegInstance?.loaded) return ffmpegInstance;
-
+/** Load a fresh ffmpeg.wasm (worker + wasm heap). Disposed by ffmpegRunner after each burst (D2 #1). */
+async function loadFFmpeg() {
     const urls = ffmpegAssetUrls(settings().cdnBase);
     const { FFmpeg } = await import(/* webpackIgnore: true */ urls.ffmpegModule);
     const { toBlobURL } = await import(/* webpackIgnore: true */ urls.utilModule);
@@ -278,102 +291,104 @@ async function getFFmpeg() {
     const ffmpeg = new FFmpeg();
     const coreBaseURL = urls.coreBase;
     const ffmpegBaseURL = urls.ffmpegBase;
-
-    // Fetch worker.js and rewrite relative imports to absolute URLs so it works as a blob Worker
-    const workerSrc = await (await fetch(`${ffmpegBaseURL}/worker.js`)).text();
-    const workerPatched = workerSrc
-        .replace(/from\s+["']\.\/const\.js["']/g, `from "${ffmpegBaseURL}/const.js"`)
-        .replace(/from\s+["']\.\/errors\.js["']/g, `from "${ffmpegBaseURL}/errors.js"`);
-    const classWorkerURL = URL.createObjectURL(new Blob([workerPatched], { type: 'text/javascript' }));
-
-    await ffmpeg.load({
-        classWorkerURL,
-        coreURL: await toBlobURL(`${coreBaseURL}/ffmpeg-core.js`, 'text/javascript'),
-        wasmURL: await toBlobURL(`${coreBaseURL}/ffmpeg-core.wasm`, 'application/wasm'),
-    });
-
-    ffmpegInstance = ffmpeg;
+    const blobUrls = [];
+    try {
+        // Fetch worker.js and rewrite relative imports to absolute URLs so it works as a blob Worker
+        const workerSrc = await (await fetch(`${ffmpegBaseURL}/worker.js`)).text();
+        const workerPatched = workerSrc
+            .replace(/from\s+["']\.\/const\.js["']/g, `from "${ffmpegBaseURL}/const.js"`)
+            .replace(/from\s+["']\.\/errors\.js["']/g, `from "${ffmpegBaseURL}/errors.js"`);
+        const classWorkerURL = URL.createObjectURL(new Blob([workerPatched], { type: 'text/javascript' }));
+        blobUrls.push(classWorkerURL);
+        const coreURL = await toBlobURL(`${coreBaseURL}/ffmpeg-core.js`, 'text/javascript');
+        blobUrls.push(coreURL);
+        const wasmURL = await toBlobURL(`${coreBaseURL}/ffmpeg-core.wasm`, 'application/wasm');
+        blobUrls.push(wasmURL);
+        await ffmpeg.load({ classWorkerURL, coreURL, wasmURL });
+    } catch (err) {
+        disposeFFmpeg({ ffmpeg, blobUrls });
+        throw err;
+    }
     console.debug('[VideoSupport] ffmpeg.wasm loaded');
-    return ffmpeg;
+    return { ffmpeg, blobUrls };
 }
 
-async function extractFrames(videoDataUrl) {
+/** Terminate the worker (frees the wasm heap) and revoke the blob URLs that held the ~30 MB core. */
+function disposeFFmpeg({ ffmpeg, blobUrls }) {
+    try { ffmpeg.terminate(); } catch { /* not loaded */ }
+    for (const u of blobUrls) { try { URL.revokeObjectURL(u); } catch { /* ignore */ } }
+    console.debug('[VideoSupport] ffmpeg.wasm terminated');
+}
+
+/** One extraction at a time on one instance; terminated when no extraction is waiting. */
+const ffmpegRunner = createFFmpegRunner({ load: loadFFmpeg, dispose: disposeFFmpeg });
+
+/** `videoBytes` is handed to the worker (its buffer is transferred); do not reuse it after. */
+async function extractFrames(videoBytes) {
     const { fps, maxDimension, maxFrames, jpegQuality } = settings();
 
     toastr.info('Extracting frames with ffmpeg...', 'Video Support', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: true });
 
     try {
-        const ffmpeg = await getFFmpeg();
-
-        // Write video to virtual filesystem
-        const videoBytes = dataUrlToUint8Array(videoDataUrl);
-        if (settings().debug) {
-            console.debug(`[VideoSupport] Input video: ${videoBytes.byteLength} bytes, first 4 bytes: ${Array.from(videoBytes.slice(0, 4)).map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
-        }
-        await ffmpeg.writeFile('input.mp4', videoBytes);
-
-        // Map JPEG quality: our 0-1 scale → ffmpeg qscale 1-31 (lower = better)
-        const qscale = Math.max(1, Math.round((1 - jpegQuality) * 30 + 1));
-
-        // Extract frames
-        await ffmpeg.exec([
-            '-i', 'input.mp4',
-            '-vf', `fps=${fps},scale=${maxDimension}:-2`,
-            '-frames:v', String(maxFrames),
-            '-q:v', String(qscale),
-            'frame_%04d.jpg',
-        ]);
-
-        // Read output frames
-        const frames = [];
-        for (let i = 1; i <= maxFrames; i++) {
-            const name = `frame_${String(i).padStart(4, '0')}.jpg`;
-            try {
-                const data = await ffmpeg.readFile(name);
-                const blob = new Blob([data], { type: 'image/jpeg' });
-                const dataUrl = await blobToDataUrl(blob);
-                frames.push(dataUrl);
-                if (settings().debug) {
-                    console.debug(`[VideoSupport] Frame ${i}: ${data.byteLength} bytes, dataUrl length: ${dataUrl.length}`);
-                    if (i === 1) {
-                        $('#video_support_debug_preview').remove();
-                        const img = document.createElement('img');
-                        img.id = 'video_support_debug_preview';
-                        img.src = dataUrl;
-                        img.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;max-width:200px;border:3px solid red;';
-                        img.title = 'Debug: first extracted frame (click to dismiss)';
-                        img.onclick = () => img.remove();
-                        document.body.appendChild(img);
-                    }
-                }
-                await ffmpeg.deleteFile(name);
-            } catch {
-                break; // no more frames
+        return await ffmpegRunner.run(async ({ ffmpeg }) => {
+            if (settings().debug) {
+                console.debug(`[VideoSupport] Input video: ${videoBytes.byteLength} bytes, first 4 bytes: ${Array.from(videoBytes.slice(0, 4)).map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
             }
-        }
+            await ffmpeg.writeFile('input.mp4', videoBytes);
 
-        // Clean up input
-        await ffmpeg.deleteFile('input.mp4');
+            // Map JPEG quality: our 0-1 scale → ffmpeg qscale 1-31 (lower = better)
+            const qscale = Math.max(1, Math.round((1 - jpegQuality) * 30 + 1));
 
-        console.debug(`[VideoSupport] Extracted ${frames.length} frames (${fps} fps, q=${jpegQuality})`);
-        toastr.clear();
-        toastr.success(`Extracted ${frames.length} frames (~${estimateTokens(frames.length, settings().tokensPerFrame)} tokens)`, 'Video Support');
-        return frames;
+            // Extract frames
+            await ffmpeg.exec([
+                '-i', 'input.mp4',
+                '-vf', `fps=${fps},scale=${maxDimension}:-2`,
+                '-frames:v', String(maxFrames),
+                '-q:v', String(qscale),
+                'frame_%04d.jpg',
+            ]);
+
+            // Read output frames
+            const frames = [];
+            for (let i = 1; i <= maxFrames; i++) {
+                const name = `frame_${String(i).padStart(4, '0')}.jpg`;
+                try {
+                    const data = await ffmpeg.readFile(name);
+                    const blob = new Blob([data], { type: 'image/jpeg' });
+                    const dataUrl = await blobToDataUrl(blob);
+                    frames.push(dataUrl);
+                    if (settings().debug) {
+                        console.debug(`[VideoSupport] Frame ${i}: ${data.byteLength} bytes, dataUrl length: ${dataUrl.length}`);
+                        if (i === 1) {
+                            $('#video_support_debug_preview').remove();
+                            const img = document.createElement('img');
+                            img.id = 'video_support_debug_preview';
+                            img.src = dataUrl;
+                            img.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;max-width:200px;border:3px solid red;';
+                            img.title = 'Debug: first extracted frame (click to dismiss)';
+                            img.onclick = () => img.remove();
+                            document.body.appendChild(img);
+                        }
+                    }
+                    await ffmpeg.deleteFile(name);
+                } catch {
+                    break; // no more frames
+                }
+            }
+
+            // Clean up input
+            await ffmpeg.deleteFile('input.mp4');
+
+            console.debug(`[VideoSupport] Extracted ${frames.length} frames (${fps} fps, q=${jpegQuality})`);
+            toastr.clear();
+            toastr.success(`Extracted ${frames.length} frames (~${estimateTokens(frames.length, settings().tokensPerFrame)} tokens)`, 'Video Support');
+            return frames;
+        });
     } catch (err) {
         toastr.clear();
         toastr.error(`Frame extraction failed: ${err.message}`, 'Video Support');
         throw err;
     }
-}
-
-function dataUrlToUint8Array(dataUrl) {
-    const base64 = dataUrl.split(',')[1];
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
 }
 
 function blobToDataUrl(blob) {
@@ -393,14 +408,14 @@ function blobToDataUrl(blob) {
 
 const audioCache = new Map();
 
-async function getAudioForVideo(videoUrl, dataUrl) {
+async function getAudioForVideo(videoUrl) {
     if (audioCache.has(videoUrl)) return audioCache.get(videoUrl);
     let b64 = null;
     const AC = window.AudioContext || window.webkitAudioContext;
     const ctx = AC ? new AC() : null;
     try {
         if (!ctx) throw new Error('Web Audio is not available');
-        const decoded = await ctx.decodeAudioData(dataUrlToUint8Array(dataUrl).buffer);
+        const decoded = await ctx.decodeAudioData(await (await videoBlob(videoUrl)).arrayBuffer());
         const len = Math.max(1, Math.ceil(decoded.duration * AUDIO_SAMPLE_RATE));
         const off = new OfflineAudioContext(1, len, AUDIO_SAMPLE_RATE); // mixes down to mono
         const src = off.createBufferSource();
@@ -436,7 +451,7 @@ function extractionSignature() {
 }
 
 /** Returns cached frames for this video if the extraction settings still match, otherwise re-extracts. */
-async function getFramesForVideo(videoUrl, dataUrl = videoUrl) {
+async function getFramesForVideo(videoUrl) {
     const signature = extractionSignature();
     const cached = frameCache.get(videoUrl);
     if (cached && cached.signature === signature) {
@@ -447,7 +462,7 @@ async function getFramesForVideo(videoUrl, dataUrl = videoUrl) {
         return cached.frames;
     }
 
-    const frames = await extractFrames(dataUrl);
+    const frames = await extractFrames(await videoBytes(videoUrl));
 
     frameCache.delete(videoUrl);
     if (frameCache.size >= FRAME_CACHE_MAX_ENTRIES) {
@@ -463,11 +478,12 @@ async function getFramesForVideo(videoUrl, dataUrl = videoUrl) {
  * The legacy extractFrames (fps sampling) stays for the legacy path and the media model.
  * `ff` is injectable; returns a data URL or null per time, in order.
  */
-async function extractFramesAt(videoDataUrl, times, ff = null) {
+async function extractFramesAt(bytes, times, ff = null) {
+    if (!ff) return ffmpegRunner.run(({ ffmpeg }) => extractFramesAt(bytes, times, ffmpeg));
+    const ffmpeg = ff;
     const { maxDimension, jpegQuality } = settings();
-    const ffmpeg = ff || await getFFmpeg();
     const qscale = Math.max(1, Math.round((1 - jpegQuality) * 30 + 1));
-    await ffmpeg.writeFile('kf_input.mp4', dataUrlToUint8Array(videoDataUrl));
+    await ffmpeg.writeFile('kf_input.mp4', bytes);
     const out = [];
     try {
         for (const t of times) {
@@ -521,27 +537,27 @@ function patchFetch() {
                 }
                 return originalFetch.call(this, url, options);
             }
-            // pendingVideo = being sent right now; otherwise only a video owned by the newest user message
-            const videoUrl = pendingVideo?.dataUrl ?? getOwnedVideoUrl(chat);
-            if (videoUrl) {
-                try {
-                    const dataUrl = await resolveVideoDataUrl(videoUrl);
-                    warnDirectSend(dataUrl);
+            try {
+                // pendingVideo = being sent right now; otherwise only a video owned by the newest user message
+                const videoUrl = pendingVideo ? await pendingVideo.upload : getOwnedVideoUrl(chat);
+                if (videoUrl) {
+                    warnDirectSend((await videoBlob(videoUrl)).size);
                     if (settings().mode === 'frontend') {
-                        const frames = await getFramesForVideo(videoUrl, dataUrl);
+                        const frames = await getFramesForVideo(videoUrl);
                         if (frames.length > 0) {
                             options = injectFrames(options, frames);
                         }
                         if (settings().sendAudio) {
-                            const audio = await getAudioForVideo(videoUrl, dataUrl);
+                            const audio = await getAudioForVideo(videoUrl);
                             if (audio) options = injectAudio(options, audio);
                         }
                     } else {
-                        options = injectInputVideo(options, dataUrl);
+                        // Swipes/regenerations of the same clip reuse one data URL (single entry, D2 #3)
+                        options = injectInputVideo(options, await directDataUrl.get(videoUrl));
                     }
-                } catch (err) {
-                    console.error('[VideoSupport] Failed to inject video:', err);
                 }
+            } catch (err) {
+                console.error('[VideoSupport] Failed to inject video:', err);
             }
         }
         return originalFetch.call(this, url, options);
@@ -553,12 +569,43 @@ function patchFetch() {
 
 let originalFetchRef = null;
 
+/**
+ * The clip as a Blob: the attached File (put at upload) or the stored file fetched once.
+ * Reads go through the Blob, never through an atob loop (D2 #3).
+ */
+const blobCache = createBlobCache({
+    max: 3,
+    fetchBlob: async (url) => {
+        const res = await (originalFetchRef ?? window.fetch)(url);
+        if (!res.ok) throw new Error(`Could not read stored video (${res.status})`);
+        return res.blob();
+    },
+});
+
+function videoBlob(url) {
+    return blobCache.get(url);
+}
+
+/** Fresh bytes per call: ffmpeg.writeFile transfers the buffer to its worker. */
+async function videoBytes(url) {
+    return new Uint8Array(await (await videoBlob(url)).arrayBuffer());
+}
+
+/** A data URL of the stored clip, built on demand (the RTR call, a direct send). */
+async function videoDataUrl(url) {
+    if (url.startsWith('data:')) return url;
+    return blobToDataUrl(await videoBlob(url));
+}
+
+/** Direct + "Send the video file": the last clip's data URL, so a swipe does not re-encode it. */
+const directDataUrl = createDataUrlMemo(videoDataUrl);
+
 /** Session state for the direct-path toasts (Fold 19, A + C). */
 const directWarn = { dossierOffShown: false, lastBigAt: null };
 const DIRECT_WARN_GAP_MS = 60000;
 
 /** Toasts when media takes the direct path: Dossier-off once per session; a big video at most once a minute. */
-function warnDirectSend(dataUrl) {
+function warnDirectSend(bytes) {
     try {
         const st = routingStatus(settings());
         const off = dossierOffNotice(st);
@@ -568,7 +615,7 @@ function warnDirectSend(dataUrl) {
             toastr.warning(off, 'Video Support', { timeOut: 15000 });
             return;
         }
-        const big = directSendWarning(dataUrlBytes(dataUrl), st, DIRECT_WARN_MB);
+        const big = directSendWarning(bytes, st, DIRECT_WARN_MB);
         if (big && rateLimitOk(directWarn.lastBigAt, Date.now(), DIRECT_WARN_GAP_MS)) {
             directWarn.lastBigAt = Date.now();
             toastr.warning(big, 'Video Support', { timeOut: 10000 });
@@ -586,14 +633,6 @@ function isCustomSource(body) {
     } catch {
         return false;
     }
-}
-
-/** Stored videos are uploaded files (URL path); convert back to a data URL for sending. Data URLs pass through. */
-async function resolveVideoDataUrl(url) {
-    if (url.startsWith('data:')) return url;
-    const res = await (originalFetchRef ?? window.fetch)(url);
-    if (!res.ok) throw new Error(`Could not read stored video (${res.status})`);
-    return blobToDataUrl(await res.blob());
 }
 
 /** Frontend mode, opt-in: inject the soundtrack as an input_audio part after the frames. */
@@ -661,48 +700,62 @@ async function onMessageSent(messageId) {
     autoContinue.count = 0; autoContinue.pending = false; autoContinue.running = false; // a real user message starts a new turn
     if (!pendingVideo) return;
 
-    const { dataUrl, fileName } = pendingVideo;
-    const msg = chat[messageId];
-
-    if (msg) {
-        if (!msg.extra) msg.extra = {};
-        if (!Array.isArray(msg.extra.media)) msg.extra.media = [];
-        const upload = uploadVideo(dataUrl, fileName);
-        if (protocolActive()) {
-            // The RP request awaits this in the fetch patch (Open fork: first pass there).
-            trackFirstPass(upload.then(url => startFirstPass({ url, title: fileName, messageId, dataUrl })));
-        }
-        const url = await upload;
-        msg.extra.media.push({ type: 'video', url, title: fileName, source: 'upload' });
-        await saveChatConditional();
-        console.debug('[VideoSupport] Saved video to message', messageId);
-        renderCard(Number(messageId));
-    }
-
-    pendingVideo = null;
+    const staged = pendingVideo;
     $('#video_support_indicator').hide();
+    const done = () => { if (pendingVideo === staged) pendingVideo = null; };
+    const msg = chat[messageId];
+    if (!msg) { done(); return; }
+
+    let url;
+    try {
+        url = await staged.upload; // normally done already: the upload starts at attach
+    } catch {
+        done();
+        return; // the attach already failed with a toast; never store the clip inline (D2 #4)
+    }
+    if (!msg.extra) msg.extra = {};
+    if (!Array.isArray(msg.extra.media)) msg.extra.media = [];
+    msg.extra.media.push({ type: 'video', url, title: staged.fileName, source: 'upload' });
+    done(); // after the push, so a direct-mode request finds the clip either way
+    if (protocolActive()) {
+        // Not awaited here or in the RP request (E2 #4, unless "wait for the dossier" is on):
+        // the dossier arrives for later turns and the message card shows its progress.
+        trackFirstPass(startFirstPass({ url, title: staged.fileName, messageId }));
+    }
+    await saveChatConditional();
+    console.debug('[VideoSupport] Saved video to message', messageId);
+    renderCard(Number(messageId));
 }
 
 /**
- * Save the video via ST's file upload API so the chat JSONL stores a short path
- * instead of megabytes of base64. Falls back to the inline data URL if the upload fails.
+ * Save the video via ST's file upload API so the chat JSONL stores a short path.
+ * ST's POST /api/files/upload takes JSON {name, data} with `data` as base64 (no multipart),
+ * so the File is encoded once here. Throws on failure: there is no inline fallback (D2 #4).
+ * On success the File is kept in the blob cache under the returned path.
  */
-async function uploadVideo(dataUrl, fileName) {
+async function uploadVideo(file, fileName) {
+    const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    let body = JSON.stringify({ name: `video_${Date.now()}_${safeName}`, data: base64FromDataUrl(await blobToDataUrl(file)) });
+    let res;
     try {
-        const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const res = await fetch('/api/files/upload', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name: `video_${Date.now()}_${safeName}`, data: dataUrl.split(',')[1] }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const { path } = await res.json();
-        if (!path) throw new Error('no path returned');
-        return path;
+        res = await fetch('/api/files/upload', { method: 'POST', headers: getRequestHeaders(), body });
+    } finally {
+        body = null;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { path } = await res.json();
+    if (!path) throw new Error('no path returned');
+    blobCache.put(path, file);
+    return path;
+}
+
+/** Remove an uploaded clip that was never sent (the attach was cleared or replaced). Best effort. */
+async function deleteUploadedVideo(path) {
+    try {
+        const res = await fetch('/api/files/delete', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ path }) });
+        if (!res.ok) console.warn('[VideoSupport] Could not delete the unsent upload:', res.status);
     } catch (err) {
-        console.warn('[VideoSupport] Upload failed, storing inline in chat file:', err);
-        toastr.warning('Could not upload video file; storing it inline in the chat.', 'Video Support');
-        return dataUrl;
+        console.warn('[VideoSupport] Could not delete the unsent upload:', err);
     }
 }
 
@@ -761,6 +814,7 @@ const dossierStore = createStore(storageAdapter);
 async function onChatChanged() {
     autoContinue.count = 0; autoContinue.pending = false; autoContinue.running = false;
     transcriptCache.clear();
+    directDataUrl.clear(); // drop the last direct-send base64 string with the old chat
     lastDecisions = [];
     renderRequeryBar();
     renderProtocolSettings();
@@ -796,6 +850,8 @@ async function onStorageSelfTest() {
 
 let firstPass = null;          // in-flight first pass of the newest attachment
 let bypassFetch = 0;           // > 0 while our own question pass runs (re-entrancy)
+const QUESTION_WAIT_MS = 180000;
+const generationIdle = createIdleGate({ busy: () => currentGenType !== null });
 const itemStatus = new Map();  // itemId → {busy:{label}} | {error} | null
 const transcriptCache = createTranscriptCache(dossierStore);
 // One shot per item for the next reply: null = the user's "Send frames" button (key frames),
@@ -868,6 +924,9 @@ async function askQuestions({ prompt, schema, maxTokens }) {
     const s = protocolSettings();
     const capsule = buildCapsule(capsuleContext(), s);
     const full = capsule ? `${capsule}\n\n${prompt}` : prompt;
+    // The send no longer waits for the first pass, so the RP reply may be running: let it finish
+    // first (one RP slot, and the fetch bypass below must not catch the reply) [U].
+    if (!await generationIdle.wait(QUESTION_WAIT_MS)) console.warn('[VideoSupport] Question pass: still generating after the wait; going ahead');
     bypassFetch++;
     try {
         try {
@@ -885,15 +944,15 @@ async function askQuestions({ prompt, schema, maxTokens }) {
 async function getMediaForItem(_itemId, item) {
     const url = item?.media_url;
     if (!url) throw new Error('no stored media for this item');
-    const dataUrl = await resolveVideoDataUrl(url);
     if (settings().mode === 'frontend') {
-        const frames = await getFramesForVideo(url, dataUrl);
+        const frames = await getFramesForVideo(url);
         // Dossier mode always sends the soundtrack (P6 #19): the transcript and timeline need it.
-        const audio = await getAudioForVideo(url, dataUrl);
+        const audio = await getAudioForVideo(url);
         const fps = settings().fps;
         return { mediaParts: buildMediaParts({ mode: 'frontend', frames, fps, audioB64: audio }), mediaSeconds: mediaSeconds({ frames, fps }) };
     }
-    return { mediaParts: buildMediaParts({ mode: 'backend', videoUrl: dataUrl }), mediaSeconds: null };
+    // The one base64 copy for the RTR call; not kept after the request (D2 #3).
+    return { mediaParts: buildMediaParts({ mode: 'backend', videoUrl: await videoDataUrl(url) }), mediaSeconds: null };
 }
 
 const protocol = createProtocol({
@@ -937,9 +996,8 @@ function trackFirstPass(p) {
 }
 
 /** Hash → register → cache lookup / first pass. Item id = media sha256. */
-async function startFirstPass({ url, title, messageId, dataUrl }) {
-    const bytes = dataUrl.startsWith('data:') ? dataUrlToUint8Array(dataUrl) : dataUrlToUint8Array(await resolveVideoDataUrl(dataUrl));
-    const { hex: id } = await sha256(bytes);
+async function startFirstPass({ url, title, messageId }) {
+    const { hex: id } = await sha256(await videoBytes(url));
     await protocol.registerItem({ id, title, mediaUrl: url, messageId });
     renderItems();
     return reportFirstPass(await protocol.ensureDossier(id));
@@ -950,6 +1008,7 @@ function reportFirstPass(r) {
     if (r.status === 'failed') toastr.error(r.error || 'Media pass failed', 'Video Support');
     else if (r.status === 'stale') toastr.warning('Using a stale dossier (media model projector changed). Regenerate to refresh.', 'Video Support');
     if (r.badge) toastr.warning(`Dossier saved; ${r.badge}.`, 'Video Support');
+    else if (r.status === 'created' && !shouldAwaitFirstPass(settings())) toastr.success('Dossier ready; the chat model uses it from your next message.', 'Video Support');
     renderItems();
     return r;
 }
@@ -973,9 +1032,10 @@ async function injectProtocolTiers(options) {
         let lastUser = -1;
         for (let i = chat.length - 1; i >= 0; i--) if (chat[i]?.is_user) { lastUser = i; break; }
         const title = chat[lastUser]?.extra?.media?.find(m => m.url === owned)?.title || 'video';
-        trackFirstPass(startFirstPass({ url: owned, title, messageId: lastUser, dataUrl: owned }));
+        trackFirstPass(startFirstPass({ url: owned, title, messageId: lastUser }));
     }
-    if (firstPass) await firstPass;
+    // E2 #4: by default the reply does not wait; it carries the dossiers that already exist.
+    if (firstPass && shouldAwaitFirstPass(settings())) await firstPass;
     const items = protocol.tierItems();
     if (!items.length) return options;
     const body = JSON.parse(options.body);
@@ -1023,11 +1083,7 @@ async function addRpFrames(body, items, tiers, ownedUrl) {
     const mediaUrl = urlById.get(it.id);
     if (!mediaUrl) return false;
     const times = decision.frames.map(f => f.t);
-    let dataUrl = null;
-    const { urls, hits } = await keyFrameCache.getOrExtract(it.id, times, async (missing) => {
-        dataUrl = dataUrl || await resolveVideoDataUrl(mediaUrl);
-        return extractFramesAt(dataUrl, missing);
-    });
+    const { urls, hits } = await keyFrameCache.getOrExtract(it.id, times, async (missing) => extractFramesAt(await videoBytes(mediaUrl), missing));
     const parts = buildFrameParts(decision.frames.map((f, i) => ({ ...f, url: urls[i] })));
     if (!parts.length || !appendPartsToLastUser(body, parts)) return false;
     if (userAsked) { framesRequested.delete(it.id); renderItems(); }
@@ -1218,7 +1274,7 @@ function renderAllCards() {
 /**
  * "Make dossier": the send path's first pass (startFirstPass / ensureDossier) without a
  * generation. Waits for a pass in progress (shared slot, shown as "queued"), and is
- * tracked as firstPass so a chat reply sent meanwhile waits for it. Note the first pass
+ * tracked as firstPass (a chat reply sent meanwhile waits for it only with waitForDossier on). Note the first pass
  * includes the question pass on the RP model (generateRaw); no chat message is made.
  */
 async function makeDossierFromCard(messageId) {
@@ -1242,7 +1298,7 @@ async function makeDossierFromCard(messageId) {
     found = cardItemFor(dossierStore.listItems(), vid.url);
     const run = found
         ? protocol.ensureDossier(found.id).then(reportFirstPass)
-        : startFirstPass({ url: vid.url, title: vid.title, messageId, dataUrl: vid.url });
+        : startFirstPass({ url: vid.url, title: vid.title, messageId });
     trackFirstPass(run);
     try {
         await run;
@@ -1409,20 +1465,28 @@ function createAttachUI() {
             fileInput.val('');
             return;
         }
-        try {
-            pendingVideo = { dataUrl: await readAsDataUrl(file), fileName: file.name };
-            $('#video_support_filename').text(file.name);
-            indicator.show();
-            console.debug('[VideoSupport] Staged:', file.name, formatBytes(file.size));
-        } catch (err) {
-            console.error('[VideoSupport] Read failed:', err);
-            toastr.error('Could not read video file.', 'Video Support');
-        }
         fileInput.val('');
+        clearStaged(); // a new pick replaces the staged clip
+        // Upload at attach (E2): the send then has nothing to wait for, and a failed upload fails
+        // the attach here instead of storing the clip inline in the chat (D2 #4).
+        const staged = { file, fileName: file.name, url: null, upload: null };
+        staged.upload = uploadVideo(file, file.name).then(path => { staged.url = path; return path; });
+        pendingVideo = staged;
+        $('#video_support_filename').text(`${file.name} (uploading…)`);
+        indicator.show();
+        try {
+            await staged.upload;
+            if (pendingVideo === staged) $('#video_support_filename').text(file.name);
+            console.debug('[VideoSupport] Staged:', file.name, formatBytes(file.size), staged.url);
+        } catch (err) {
+            console.error('[VideoSupport] Upload failed:', err);
+            toastr.error(`Could not upload the video (${err?.message || err}); it was not attached. Try again.`, 'Video Support');
+            if (pendingVideo === staged) { pendingVideo = null; indicator.hide(); }
+        }
     });
 
     $(document).on('click', '#video_support_clear', () => {
-        pendingVideo = null;
+        clearStaged();
         indicator.hide();
     });
 }
@@ -1499,7 +1563,7 @@ function createSettingsUI() {
                 <div class="video-support-setting">
                     <label for="video_support_cdn_base">ffmpeg.wasm source (npm-layout base URL)</label>
                     <input type="text" id="video_support_cdn_base" class="text_pole" />
-                    <small class="video-support-hint">"Extract frames in the browser" downloads ffmpeg.wasm (~30 MB) from here on first use. Default is jsDelivr (needs browser internet). To avoid the CDN, self-host @ffmpeg/ffmpeg 0.12.15, @ffmpeg/util 0.12.1 and @ffmpeg/core 0.12.9 in an npm-style folder and point this at it. Reload ffmpeg by changing the value.</small>
+                    <small class="video-support-hint">"Extract frames in the browser" (and key frames for the roleplay model) download ffmpeg.wasm (~30 MB) from here for each extraction; it is shut down afterwards to free the memory, so the browser cache matters. Default is jsDelivr (needs browser internet). To avoid the CDN, self-host @ffmpeg/ffmpeg 0.12.15, @ffmpeg/util 0.12.1 and @ffmpeg/core 0.12.9 in an npm-style folder and point this at it. A changed value applies to the next extraction.</small>
                 </div>
                 <div class="video-support-setting">
                     <label class="checkbox_label" for="video_support_send_audio">
@@ -1534,6 +1598,13 @@ function createSettingsUI() {
                     <small id="video_support_rp_vision_hint" class="video-support-hint" style="display:none"></small>
                 </div>
                 <div class="video-support-setting">
+                    <label class="checkbox_label" for="video_support_wait_dossier">
+                        <input type="checkbox" id="video_support_wait_dossier" />
+                        Wait for a new video's dossier before the reply
+                    </label>
+                    <small class="video-support-hint">Off (default): your message goes to the chat model at once, with the dossiers that already exist; a new video's dossier is made in the background (the card under the message shows progress) and is used from your next message. On: the reply waits until the dossier is done, which can take minutes during a model swap.</small>
+                </div>
+                <div class="video-support-setting">
                     <label>Dossier settings</label>
                     <small class="video-support-hint">Empty boxes inherit: this chat → all chats → default.</small>
                     <div id="video_support_protocol_rows"></div>
@@ -1555,13 +1626,12 @@ function createSettingsUI() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function readAsDataUrl(file) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-    });
+/** Drop the staged clip; an upload that finished but was never sent is deleted from user/files. */
+function clearStaged() {
+    const staged = pendingVideo;
+    pendingVideo = null;
+    if (!staged) return;
+    staged.upload.then(path => deleteUploadedVideo(path), () => {});
 }
 
 function formatBytes(n) {
@@ -1597,7 +1667,7 @@ jQuery(async () => {
         currentGenType = type || 'normal';
         currentGenDryRun = !!dryRun;
     });
-    eventSource.on(event_types.GENERATION_ENDED, () => { currentGenType = null; autoContinue.running = false; maybeAutoContinue(); });
-    eventSource.on(event_types.GENERATION_STOPPED, () => { currentGenType = null; autoContinue.pending = false; autoContinue.running = false; });
+    eventSource.on(event_types.GENERATION_ENDED, () => { currentGenType = null; autoContinue.running = false; generationIdle.notify(); maybeAutoContinue(); });
+    eventSource.on(event_types.GENERATION_STOPPED, () => { currentGenType = null; autoContinue.pending = false; autoContinue.running = false; generationIdle.notify(); });
     console.log('[VideoSupport] Loaded');
 });
